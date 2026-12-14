@@ -114,6 +114,8 @@ impl ReusedSubtree {
 
 #[derive(Default, Debug)]
 pub(crate) struct Replay {
+    #[cfg(windows)]
+    pub(crate) consumed: usize,
     pub(crate) keystroke: Keystroke,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
 }
@@ -545,6 +547,8 @@ impl DispatchTree {
             let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
             if !bindings.is_empty() {
                 to_replay.push(Replay {
+                    #[cfg(windows)]
+                    consumed: last + 1,
                     keystroke: input.drain(0..=last).next_back().unwrap(),
                     bindings,
                 });
@@ -553,6 +557,8 @@ impl DispatchTree {
         }
         if to_replay.is_empty() {
             to_replay.push(Replay {
+                #[cfg(windows)]
+                consumed: 1,
                 keystroke: input.remove(0),
                 ..Default::default()
             });

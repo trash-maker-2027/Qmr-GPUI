@@ -149,10 +149,18 @@ impl WindowsWindowInner {
             }
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
-            WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
-            WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
-            WM_CHAR => self.handle_char_msg(wparam),
-            WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+            WM_SYSKEYUP | WM_KEYUP => self.handle_keyup_msg(wparam, lparam, msg == WM_SYSKEYUP),
+            WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR => {
+                self.handle_char_msg(msg, wparam, lparam)
+            }
+            WM_IME_STARTCOMPOSITION => {
+                self.state.ime_composing.set(true);
+                self.handle_ime_position(handle)
+            }
+            WM_IME_ENDCOMPOSITION => {
+                self.state.ime_composing.set(false);
+                None
+            }
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
@@ -430,71 +438,110 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
-            PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        })?;
-        let mut func = self.state.callbacks.input.take()?;
+    fn dispatch_keyboard_message(
+        &self,
+        event: WindowsKeyEvent,
+        input: Option<PlatformInput>,
+    ) -> WindowsKeyResult {
+        if let Some(mut callback) = self.state.callbacks.windows_keyboard.take() {
+            let result = callback(event, input);
+            self.state.callbacks.windows_keyboard.set(Some(callback));
+            result
+        } else {
+            self.dispatch_normal_key(input)
+        }
+    }
 
-        func(input);
-        self.state.callbacks.input.set(Some(func));
-
-        // Always return 0 to indicate that the message was handled, so we could properly handle `ModifiersChanged` event.
-        Some(0)
+    fn dispatch_normal_key(&self, input: Option<PlatformInput>) -> WindowsKeyResult {
+        let Some(input) = input else {
+            return WindowsKeyResult::Continue;
+        };
+        let Some(mut callback) = self.state.callbacks.input.take() else {
+            return WindowsKeyResult::Continue;
+        };
+        let handled = !callback(input).propagate;
+        self.state.callbacks.input.set(Some(callback));
+        if handled {
+            WindowsKeyResult::Handled
+        } else {
+            WindowsKeyResult::Continue
+        }
     }
 
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
-    pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let Some(input) = handle_key_event(
+    pub(crate) fn handle_keydown_msg(&self, message: &MSG) -> WindowsKeyResult {
+        let wparam = message.wParam;
+        let lparam = message.lParam;
+        let key = VIRTUAL_KEY(wparam.loword());
+        let input = handle_key_event(
             wparam,
             lparam,
             &self.state,
             |keystroke, prefer_character_input| {
                 PlatformInput::KeyDown(KeyDownEvent {
                     keystroke,
-                    is_held: lparam.0 & (0x1 << 30) > 0,
+                    is_held: lparam.0 & (1 << 30) != 0,
                     prefer_character_input,
                 })
             },
-        ) else {
-            return Some(1);
-        };
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-
-        let handled = !func(input).propagate;
-
-        self.state.callbacks.input.set(Some(func));
-
-        if handled { Some(0) } else { Some(1) }
+        );
+        let system_alt = message.message == WM_SYSKEYDOWN && lparam.0 & (1 << 29) != 0;
+        if matches!(key, VK_LWIN | VK_RWIN)
+            || is_virtual_key_pressed(VK_LWIN)
+            || is_virtual_key_pressed(VK_RWIN)
+            || (system_alt && key == VK_F4)
+        {
+            return self.dispatch_normal_key(input);
+        }
+        let alt_numpad = system_alt && (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&key.0);
+        self.state.alt_numpad.set(alt_numpad);
+        let mut event = windows_key_event(WindowsKeyKind::Down, wparam, lparam);
+        event.composing = key == VK_PROCESSKEY || self.state.ime_composing.get() || alt_numpad;
+        self.dispatch_keyboard_message(event, input)
     }
 
-    fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
+    fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM, system: bool) -> Option<isize> {
+        let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        }) else {
-            return Some(1);
-        };
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-
-        let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
-
-        if handled { Some(0) } else { Some(1) }
+        });
+        let normalized = input.is_some();
+        let result = self.dispatch_keyboard_message(
+            windows_key_event(WindowsKeyKind::Up, wparam, lparam),
+            input,
+        );
+        if result == WindowsKeyResult::Handled || (system && normalized) {
+            Some(0)
+        } else if system {
+            None
+        } else {
+            Some(1)
+        }
     }
 
-    fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+    fn handle_char_msg(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let kind = if matches!(message, WM_DEADCHAR | WM_SYSDEADCHAR) {
+            WindowsKeyKind::Dead
+        } else {
+            WindowsKeyKind::Character(wparam.loword())
+        };
+        // Alt+numpad produces a standalone text commit with the scan code
+        // of the Alt key. It is not an additional Alt keydown.
+        if !self.state.alt_numpad.take()
+            && !self.state.ime_composing.get()
+            && self.dispatch_keyboard_message(windows_key_event(kind, wparam, lparam), None)
+                == WindowsKeyResult::Handled
+        {
+            self.state.pending_surrogate.set(None);
+            return Some(0);
+        }
+        if message != WM_CHAR {
+            return None;
+        }
         let input = self.parse_char_message(wparam)?;
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
-
         Some(0)
     }
 
@@ -838,6 +885,10 @@ impl WindowsWindowInner {
         let this = self.clone();
 
         if !activated {
+            this.state.ime_composing.set(false);
+            this.state.pending_ime_text.set(false);
+            this.state.alt_numpad.set(false);
+            this.state.pending_surrogate.set(None);
             this.state.cursor_visible.store(true, Ordering::Relaxed);
         }
 
@@ -1655,6 +1706,52 @@ impl Drop for ImeContext {
         unsafe {
             ImmReleaseContext(self.hwnd, self.himc).ok().log_err();
         }
+    }
+}
+
+fn windows_key_event(kind: WindowsKeyKind, wparam: WPARAM, lparam: LPARAM) -> WindowsKeyEvent {
+    use windows::Win32::System::Console::{
+        CAPSLOCK_ON, ENHANCED_KEY, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, NUMLOCK_ON,
+        RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, SCROLLLOCK_ON, SHIFT_PRESSED,
+    };
+
+    let mut control_key_state = 0;
+    for (key, mask) in [
+        (VK_LMENU, LEFT_ALT_PRESSED),
+        (VK_RMENU, RIGHT_ALT_PRESSED),
+        (VK_LCONTROL, LEFT_CTRL_PRESSED),
+        (VK_RCONTROL, RIGHT_CTRL_PRESSED),
+        (VK_SHIFT, SHIFT_PRESSED),
+    ] {
+        if is_virtual_key_pressed(key) {
+            control_key_state |= mask;
+        }
+    }
+    for (key, mask) in [
+        (VK_NUMLOCK, NUMLOCK_ON),
+        (VK_SCROLL, SCROLLLOCK_ON),
+        (VK_CAPITAL, CAPSLOCK_ON),
+    ] {
+        if unsafe { GetKeyState(key.0.into()) } & 1 != 0 {
+            control_key_state |= mask;
+        }
+    }
+    if lparam.0 & (1 << 24) != 0 {
+        control_key_state |= ENHANCED_KEY;
+    }
+    WindowsKeyEvent {
+        kind,
+        virtual_key: match kind {
+            WindowsKeyKind::Down | WindowsKeyKind::Up => wparam.loword(),
+            WindowsKeyKind::Character(_) | WindowsKeyKind::Dead => 0,
+        },
+        scan_code: (lparam.0 >> 16) as u16 & 0xff,
+        control_key_state,
+        layout: unsafe { GetKeyboardLayout(0) }.0 as usize,
+        time: unsafe { GetMessageTime() } as u32,
+        repeat_count: lparam.0 as u16,
+        was_down: lparam.0 & (1 << 30) != 0,
+        composing: false,
     }
 }
 
