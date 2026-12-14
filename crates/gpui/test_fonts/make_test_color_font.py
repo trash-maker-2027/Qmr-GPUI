@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate GpuiTestColor.ttf: one COLRv0 color glyph ("A").
+"""Generate GpuiTestColor.ttf: a COLRv0 color glyph ("A") and a plain outline ("B").
 
 Tests use this to verify that color-glyph capability is detected from font
 tables (COLR/CPAL), not from a font's PostScript name.
@@ -28,7 +28,7 @@ def glyph(contours=()):
 def main():
     builder = FontBuilder(UPEM, isTTF=True)
     builder.setupGlyphOrder([".notdef", "A", "layer0", "space"])
-    builder.setupCharacterMap({0x41: "A", 0x6D: "space"})
+    builder.setupCharacterMap({0x41: "A", 0x42: "layer0", 0x6D: "space"})
     builder.setupGlyf(
         {
             ".notdef": glyph(),
@@ -66,6 +66,9 @@ def main():
 
     builder.font["CPAL"] = buildCPAL([[(1.0, 0.0, 0.0, 1.0)]])
     builder.font["COLR"] = buildCOLR({"A": [("layer0", 0)]}, version=0)
+    # Preserve the original fixture timestamp so regeneration is byte-for-byte reproducible.
+    builder.font["head"].created = builder.font["head"].modified = 3878619616
+    builder.font.recalcTimestamp = False
     builder.save(OUT)
 
 

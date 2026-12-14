@@ -126,6 +126,13 @@ impl From<f32> for SvgSize {
 impl SvgRenderer {
     /// Creates a new SVG renderer with the provided asset source.
     pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
+        Self::with_font_defaults(asset_source, None)
+    }
+
+    pub(crate) fn with_font_defaults(
+        asset_source: Arc<dyn AssetSource>,
+        defaults: Option<crate::FontDefaults>,
+    ) -> Self {
         static SYSTEM_FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
@@ -145,8 +152,12 @@ impl SvgRenderer {
             move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
                 let fontdb = enriched_fontdb.get_or_init(|| {
                     let mut db = (**SYSTEM_FONT_DB).clone();
-                    load_bundled_fonts(&*asset_source, &mut db);
-                    fix_generic_font_families(&mut db);
+                    if let Some(defaults) = &defaults {
+                        load_application_fonts(&*asset_source, &mut db, defaults);
+                    } else {
+                        load_bundled_fonts(&*asset_source, &mut db);
+                        fix_generic_font_families(&mut db);
+                    }
                     Mutex::new(FontDatabase {
                         database: Arc::new(db),
                         owned_faces: FxHashMap::default(),
@@ -485,6 +496,30 @@ fn push_xml_escaped(xml: &mut String, text: &str) {
     }
 }
 
+fn load_application_fonts(
+    asset_source: &dyn AssetSource,
+    db: &mut usvg::fontdb::Database,
+    defaults: &crate::FontDefaults,
+) {
+    match asset_source.list(&defaults.asset_directory) {
+        Ok(paths) => {
+            for path in paths.into_iter().filter(|path| path.ends_with(".ttf")) {
+                match asset_source.load(&path) {
+                    Ok(Some(data)) => db.load_font_data(data.into_owned()),
+                    Ok(None) => log::warn!("Bundled font not found: {path}"),
+                    Err(error) => log::warn!("Failed to load bundled font {path}: {error}"),
+                }
+            }
+        }
+        Err(error) => log::warn!("Failed to list application fonts: {error}"),
+    }
+    db.set_sans_serif_family(defaults.proportional.to_string());
+    db.set_serif_family(defaults.proportional.to_string());
+    db.set_cursive_family(defaults.proportional.to_string());
+    db.set_fantasy_family(defaults.proportional.to_string());
+    db.set_monospace_family(defaults.monospace.to_string());
+}
+
 fn load_bundled_fonts(asset_source: &dyn AssetSource, db: &mut usvg::fontdb::Database) {
     let font_paths = [
         "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
@@ -701,6 +736,36 @@ mod tests {
         assert_eq!(selections.get(), 4);
     }
 
+    #[test]
+    fn application_fonts_resolve_svg_generic_families() {
+        let mut db = Database::new();
+        let defaults = crate::FontDefaults {
+            proportional: "IBM Plex Sans".into(),
+            monospace: "Lilex".into(),
+            asset_directory: "fonts/".into(),
+        };
+        load_application_fonts(&BundledFonts, &mut db, &defaults);
+
+        let resolve = |family| {
+            db.query(&Query {
+                families: &[family],
+                ..Default::default()
+            })
+        };
+        let sans = resolve(Family::Name("IBM Plex Sans")).expect("application sans font");
+        let mono = resolve(Family::Name("Lilex")).expect("application mono font");
+        assert_ne!(sans, mono);
+        for family in [
+            Family::SansSerif,
+            Family::Serif,
+            Family::Cursive,
+            Family::Fantasy,
+        ] {
+            assert_eq!(resolve(family), Some(sans));
+        }
+        assert_eq!(resolve(Family::Monospace), Some(mono));
+    }
+
     fn db_with_bundled_fonts() -> Database {
         let mut db = Database::new();
         db.load_font_data(IBM_PLEX_REGULAR.to_vec());
@@ -847,8 +912,15 @@ mod tests {
             })
         }
 
-        fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-            Ok(Vec::new())
+        fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+            Ok([
+                "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
+                "fonts/lilex/Lilex-Regular.ttf",
+            ]
+            .into_iter()
+            .filter(|file| file.starts_with(path))
+            .map(SharedString::from)
+            .collect())
         }
     }
 

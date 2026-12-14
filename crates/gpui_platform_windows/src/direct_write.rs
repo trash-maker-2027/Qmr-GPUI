@@ -102,6 +102,8 @@ impl Drop for DirectWriteComponents {
     }
 }
 
+const MAX_TAB_INTERVALS: usize = 256;
+
 struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
@@ -511,7 +513,9 @@ impl DirectWriteState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Result<LineLayout> {
-        let tab_interval = if let Some(first_run) = font_runs.first() {
+        let tab_interval = if text.contains('\t')
+            && let Some(first_run) = font_runs.first()
+        {
             let key = (first_run.font_id, font_size);
             let interval = match self.tab_intervals.get(&key).copied() {
                 Some(interval) => interval,
@@ -522,6 +526,9 @@ impl DirectWriteState {
                     let advance = self.get_advance(first_run.font_id, space)?.width;
                     let units_per_em = self.font_metrics(first_run.font_id).units_per_em;
                     let interval = font_size * (4.0 * advance / units_per_em as f32);
+                    if self.tab_intervals.len() >= MAX_TAB_INTERVALS {
+                        self.tab_intervals.clear();
+                    }
                     self.tab_intervals.insert(key, interval);
                     interval
                 }
@@ -2082,6 +2089,8 @@ mod tests {
             })?;
             for font_size in [px(12.0), px(24.0)] {
                 fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
+                assert_eq!(fonts.state.read().tab_intervals.len(), entry_count);
+                fonts.layout_line("\t", font_size, &[FontRun { font_id, len: 1 }]);
                 entry_count += 1;
                 let interval = {
                     let state = fonts.state.read();
@@ -2110,6 +2119,20 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tab_interval_cache_is_bounded_during_font_size_changes() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&gpui::font("Consolas"))?;
+        for step in 0..=super::MAX_TAB_INTERVALS {
+            let size = px(12.0 + step as f32 / 64.0);
+            fonts.layout_line("\t", size, &[FontRun { font_id, len: 1 }]);
+        }
+        let state = fonts.state.read();
+        assert!(state.tab_intervals.len() <= super::MAX_TAB_INTERVALS);
+        assert!(!state.tab_intervals.contains_key(&(font_id, px(12.0))));
         Ok(())
     }
 

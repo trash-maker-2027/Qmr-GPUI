@@ -230,6 +230,30 @@ impl Drop for MissingGlyphReceiver {
     }
 }
 
+/// Application-specific default fonts. Unconfigured applications retain GPUI defaults.
+#[derive(Clone, Debug)]
+pub struct FontDefaults {
+    /// Family used for proportional interface text and legacy sans-serif aliases.
+    pub proportional: SharedString,
+    /// Family used for code and legacy monospace aliases.
+    pub monospace: SharedString,
+    /// Asset directory containing the application's bundled TrueType fonts.
+    pub asset_directory: SharedString,
+}
+
+impl FontDefaults {
+    fn resolve<'a>(&self, font: &'a Font) -> Cow<'a, Font> {
+        let family = match font.family.as_str() {
+            ".ZedMono" | "Zed Plex Mono" => &self.monospace,
+            ".ZedSans" | "Zed Plex Sans" => &self.proportional,
+            _ => return Cow::Borrowed(font),
+        };
+        let mut resolved = font.clone();
+        resolved.family = family.clone();
+        Cow::Owned(resolved)
+    }
+}
+
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
@@ -237,6 +261,7 @@ pub struct TextSystem {
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
+    font_defaults: RwLock<Option<FontDefaults>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
     font_generation: Arc<AtomicUsize>,
     missing_glyph_reporter: Arc<MissingGlyphReporter>,
@@ -261,6 +286,7 @@ impl TextSystem {
             raster_bounds: RwLock::default(),
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
+            font_defaults: RwLock::new(None),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
                 font(".ZedMono"),
@@ -297,16 +323,30 @@ impl TextSystem {
         names
     }
 
+    pub(crate) fn set_font_defaults(&self, defaults: FontDefaults) {
+        let mut current = self.font_defaults.write();
+        *current = Some(defaults);
+        self.invalidate_font_cache();
+    }
+
+    pub(crate) fn font_defaults(&self) -> Option<FontDefaults> {
+        self.font_defaults.read().clone()
+    }
+
     /// Add a font's data to the text system.
     ///
     /// Cached font resolution and line layouts are invalidated after installation.
     /// Layouts already in progress may complete against the previous font set.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
+        self.invalidate_font_cache();
+        Ok(())
+    }
+
+    fn invalidate_font_cache(&self) {
         self.font_ids_by_font.write().clear();
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
-        Ok(())
     }
 
     /// Takes the receiver for missing-glyph reports.
@@ -576,6 +616,7 @@ impl TextSystem {
     }
 
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
+        let defaults = self.font_defaults.read();
         let mut font_error = None;
         let font_id = {
             let mut font_ids = self.font_ids_by_font.upgradable_read();
@@ -586,6 +627,12 @@ impl TextSystem {
             }
 
             let mut lookup_font = |candidate: &Font| {
+                let requested = candidate == font;
+                let resolved = match defaults.as_ref() {
+                    Some(defaults) => defaults.resolve(candidate),
+                    None => Cow::Borrowed(candidate),
+                };
+                let candidate = resolved.as_ref();
                 let cached = if let Some(cached) = font_ids.get(candidate) {
                     cached.clone()
                 } else {
@@ -602,7 +649,7 @@ impl TextSystem {
                     CachedFont::Direct(font_id) => Some(font_id),
                     CachedFont::Fallback(_) => None,
                     CachedFont::Missing(error) => {
-                        if candidate == font {
+                        if requested {
                             font_error = Some(error);
                         }
                         None
@@ -1212,6 +1259,72 @@ impl TextRun {
 #[repr(C)]
 pub struct GlyphId(pub u32);
 
+/// The glyphs with a color representation in an OpenType font face.
+#[derive(Default)]
+pub struct ColorGlyphs(Box<[bool]>);
+
+impl ColorGlyphs {
+    /// Reads color coverage once per face, including faces supplied as separate native tables.
+    pub fn from_font_tables<T: Deref<Target = [u8]>>(
+        mut table: impl FnMut(&[u8; 4]) -> Option<T>,
+    ) -> Self {
+        let layers = table(b"COLR");
+        let bitmaps = table(b"CBDT");
+        let strikes = table(b"sbix");
+        if layers.is_none() && bitmaps.is_none() && strikes.is_none() {
+            return Self::default();
+        }
+        let Some(profile) = table(b"maxp")
+            .as_deref()
+            .and_then(ttf_parser::maxp::Table::parse)
+        else {
+            return Self::default();
+        };
+        let palettes = table(b"CPAL");
+        let layers = palettes
+            .as_deref()
+            .and_then(ttf_parser::cpal::Table::parse)
+            .and_then(|palettes| ttf_parser::colr::Table::parse(palettes, layers.as_deref()?));
+        let locations = table(b"CBLC");
+        let bitmaps = locations
+            .as_deref()
+            .and_then(ttf_parser::cblc::Table::parse)
+            .and_then(|locations| ttf_parser::cbdt::Table::parse(locations, bitmaps.as_deref()?));
+        let strikes = strikes
+            .as_deref()
+            .and_then(|bytes| ttf_parser::sbix::Table::parse(profile.number_of_glyphs, bytes));
+
+        Self(
+            (0..profile.number_of_glyphs.get())
+                .map(|index| {
+                    let glyph = ttf_parser::GlyphId(index);
+                    layers.is_some_and(|layers| layers.contains(glyph))
+                        || strikes.is_some_and(|table| {
+                            table
+                                .strikes
+                                .into_iter()
+                                .any(|strike| strike.get(glyph).is_some())
+                        })
+                        || bitmaps
+                            .and_then(|table| table.get(glyph, u16::MAX))
+                            .is_some_and(|bitmap| {
+                                matches!(
+                                    bitmap.format,
+                                    ttf_parser::RasterImageFormat::PNG
+                                        | ttf_parser::RasterImageFormat::BitmapPremulBgra32
+                                )
+                            })
+                })
+                .collect(),
+        )
+    }
+
+    /// Returns whether this glyph should use the polychrome atlas.
+    pub fn contains(&self, glyph: GlyphId) -> bool {
+        self.0.get(glyph.0 as usize).copied().unwrap_or(false)
+    }
+}
+
 /// Parameters for rendering a glyph, used as cache keys for raster bounds.
 ///
 /// This struct identifies a specific glyph rendering configuration including
@@ -1436,6 +1549,67 @@ pub(crate) mod font_resolution_tests {
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+    }
+
+    #[test]
+    fn custom_default_fallbacks_are_cached_and_invalidated() {
+        let text_system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let window = WindowTextSystem::new(text_system.clone());
+        let requested = font("Missing Font");
+        let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
+        text_system.set_font_defaults(FontDefaults {
+            proportional: "Arial".into(),
+            monospace: "Test Mono".into(),
+            asset_directory: "fonts/custom/".into(),
+        });
+        {
+            let mut font_ids = text_system.font_ids_by_font.write();
+            font_ids.insert(requested.clone(), missing.clone());
+            font_ids.insert(font(".ZedMono"), CachedFont::Direct(FontId(99)));
+            font_ids.insert(font("Test Mono"), CachedFont::Direct(FontId(21)));
+            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(22)));
+        }
+        assert_eq!(window.resolve_font(&requested), FontId(21));
+        text_system
+            .font_ids_by_font
+            .write()
+            .insert(font("Test Mono"), CachedFont::Direct(FontId(23)));
+        assert_eq!(window.resolve_font(&requested), FontId(21));
+
+        text_system.set_font_defaults(FontDefaults {
+            proportional: "Arial".into(),
+            monospace: "Another Font".into(),
+            asset_directory: "fonts/custom/".into(),
+        });
+        {
+            let mut font_ids = text_system.font_ids_by_font.write();
+            font_ids.insert(requested.clone(), missing);
+            font_ids.insert(font("Another Font"), CachedFont::Direct(FontId(24)));
+        }
+        assert_eq!(window.resolve_font(&requested), FontId(24));
+    }
+
+    #[test]
+    fn font_defaults_preserve_custom_families_and_styles() {
+        let defaults = FontDefaults {
+            proportional: "Test Sans".into(),
+            monospace: "Test Mono".into(),
+            asset_directory: "fonts/custom/".into(),
+        };
+        for (alias, expected) in [
+            (".ZedMono", "Test Mono"),
+            ("Zed Plex Mono", "Test Mono"),
+            (".ZedSans", "Test Sans"),
+            ("Zed Plex Sans", "Test Sans"),
+            ("Custom Family", "Custom Family"),
+            (".SystemUIFont", ".SystemUIFont"),
+        ] {
+            let requested = font(alias).bold().italic();
+            assert_eq!(
+                *defaults.resolve(&requested),
+                font(expected).bold().italic()
+            );
+        }
     }
 
     pub(crate) struct CountingTextSystem {

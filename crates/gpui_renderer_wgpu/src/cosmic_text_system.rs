@@ -4,10 +4,10 @@ use cosmic_text::{
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
 };
 use gpui::{
-    Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
-    FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
-    PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, size,
+    Bounds, ColorGlyphs, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures,
+    FontId, FontMetrics, FontRun, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink,
+    Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
+    ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
 
 use gpui_util::collections::FxHashMap;
@@ -68,7 +68,7 @@ struct CosmicTextSystemState {
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
-    has_color_glyphs: bool,
+    color_glyphs: ColorGlyphs,
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
@@ -486,7 +486,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: cosmic_features.clone(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                color_glyphs: color_glyphs(self.font_system.db(), database_id),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
                 weight,
                 variable,
@@ -589,7 +589,15 @@ impl CosmicTextSystemState {
                 Ok((bitmap_size, image.data))
             }
             swash::scale::image::Content::Mask => {
-                if params.subpixel_rendering {
+                if params.is_emoji {
+                    // A color strike may be unavailable at this size, leaving a regular outline.
+                    let expanded = image
+                        .data
+                        .iter()
+                        .flat_map(|&alpha| [0, 0, 0, alpha])
+                        .collect();
+                    Ok((bitmap_size, expanded))
+                } else if params.subpixel_rendering {
                     // We must always return RGBA data when subpixel rendering is requested.
                     let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
                     Ok((bitmap_size, expanded))
@@ -695,7 +703,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                color_glyphs: color_glyphs(self.font_system.db(), id),
                 user_fallback_chain: Arc::from(Vec::new()),
                 weight,
                 variable,
@@ -935,7 +943,9 @@ impl CosmicTextSystemState {
                     (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
                 ),
                 index: glyph.start,
-                is_emoji: loaded_font.has_color_glyphs,
+                is_emoji: loaded_font
+                    .color_glyphs
+                    .contains(GlyphId(glyph.glyph_id.into())),
             };
 
             if let Some(last_run) = runs
@@ -1325,16 +1335,15 @@ fn face_info_into_properties(
     }
 }
 
-fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
+fn color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> ColorGlyphs {
     db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
-            })
-            .unwrap_or(false)
+        let face = ttf_parser::RawFace::parse(data, face_index).ok()?;
+        Some(ColorGlyphs::from_font_tables(|tag| {
+            face.table(ttf_parser::Tag::from_bytes(tag))
+        }))
     })
-    .unwrap_or(false)
+    .flatten()
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1378,57 +1387,49 @@ mod tests {
             Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
         ])?;
 
-        let monochrome_id = platform_text_system.font_id(&gpui::font("Lilex"))?;
         let color_id = platform_text_system.font_id(&gpui::font("GpuiTestColor"))?;
-        assert!(
-            !platform_text_system
-                .0
-                .read()
-                .loaded_font(monochrome_id)
-                .has_color_glyphs
-        );
-        assert!(
-            platform_text_system
-                .0
-                .read()
-                .loaded_font(color_id)
-                .has_color_glyphs
-        );
-
         let layout = platform_text_system.layout_line(
-            "Am",
+            "ABm",
             gpui::px(16.0),
             &[gpui::FontRun {
                 font_id: color_id,
-                len: 2,
+                len: 3,
             }],
         );
-        let glyphs = layout
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .collect::<Vec<_>>();
-        // The fixture maps 'm' to glyph 3, not to a variation selector.
+        let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+        // The fixture maps 'B' to a visible monochrome outline and 'm' to empty glyph 3.
         assert_eq!(
-            glyphs.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>(),
-            [1, 3]
+            glyphs
+                .iter()
+                .map(|glyph| (glyph.id.0, glyph.is_emoji))
+                .collect::<Vec<_>>(),
+            [(1, true), (2, false), (3, false)]
         );
-        assert!(glyphs.iter().all(|glyph| glyph.is_emoji));
-
-        let bounds = |glyph_id| {
-            platform_text_system.glyph_raster_bounds(&RenderGlyphParams {
+        for glyph in glyphs {
+            let params = RenderGlyphParams {
                 font_id: color_id,
-                glyph_id: GlyphId(glyph_id),
+                glyph_id: glyph.id,
                 font_size: gpui::px(16.0),
                 subpixel_variant: Default::default(),
                 scale_factor: 1.0,
-                is_emoji: true,
+                is_emoji: glyph.is_emoji,
                 subpixel_rendering: false,
                 dilation: 0,
-            })
-        };
-        assert!(!bounds(1)?.is_zero());
-        assert!(bounds(3)?.is_zero());
+            };
+            let bounds = platform_text_system.glyph_raster_bounds(&params)?;
+            if glyph.id == GlyphId(3) {
+                assert!(bounds.is_zero());
+            } else {
+                assert!(!bounds.is_zero());
+                let (size, bytes) = platform_text_system.rasterize_glyph(&params, bounds)?;
+                let channels = if glyph.is_emoji { 4 } else { 1 };
+                assert_eq!(
+                    bytes.len(),
+                    (size.width.0 * size.height.0) as usize * channels
+                );
+                assert!(bytes.iter().any(|byte| *byte != 0));
+            }
+        }
 
         Ok(())
     }

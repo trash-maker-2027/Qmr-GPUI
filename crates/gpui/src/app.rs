@@ -272,8 +272,19 @@ impl Application {
         let mut context_lock = self.0.borrow_mut();
         let asset_source = Arc::new(asset_source);
         context_lock.asset_source = asset_source.clone();
-        context_lock.svg_renderer = SvgRenderer::new(asset_source);
+        context_lock.svg_renderer =
+            SvgRenderer::with_font_defaults(asset_source, context_lock.text_system.font_defaults());
         drop(context_lock);
+        self
+    }
+
+    /// Sets the interface and monospace defaults for both text and SVG rendering.
+    pub fn with_font_defaults(self, defaults: crate::FontDefaults) -> Self {
+        let mut app = self.0.borrow_mut();
+        app.text_system.set_font_defaults(defaults.clone());
+        app.svg_renderer =
+            SvgRenderer::with_font_defaults(app.asset_source.clone(), Some(defaults));
+        drop(app);
         self
     }
 

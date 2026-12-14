@@ -32,10 +32,10 @@ use font_kit::{
     sources::mem::MemSource,
 };
 use gpui::{
-    Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams,
-    Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
-    TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    Bounds, ColorGlyphs, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics,
+    FontRun, FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem,
+    RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedGlyphs, ShapedRun,
+    SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use objc2_core_text::{CTParagraphStyle, CTParagraphStyleSetting, CTParagraphStyleSpecifier};
@@ -120,15 +120,15 @@ struct AppleTextSystemState {
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
-    has_color_glyphs: Vec<bool>,
+    color_glyphs: Vec<ColorGlyphs>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
     sized_fonts: FxHashMap<(FontId, u32), CTFont>,
 }
 
-/// Font sizes can animate, so the cache is cleared rather than left to grow.
-const MAX_SIZED_FONTS: usize = 256;
+/// Font sizes can animate, so each size-dependent cache is bounded.
+const MAX_FONT_SIZE_CACHE_ENTRIES: usize = 256;
 
 impl AppleTextSystem {
     /// Create a new AppleTextSystem.
@@ -140,7 +140,7 @@ impl AppleTextSystem {
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
-            has_color_glyphs: Vec::new(),
+            color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
         }))
@@ -425,7 +425,7 @@ impl AppleTextSystemState {
             font_ids.push(font_id);
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            self.has_color_glyphs.push(has_color_glyphs(&font));
+            self.color_glyphs.push(color_glyphs(&font));
             self.fonts.push(font);
         }
         Ok(font_ids)
@@ -451,17 +451,10 @@ impl AppleTextSystemState {
                 .insert(postscript_name, font_id);
             let font =
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
-            self.has_color_glyphs.push(has_color_glyphs(&font));
+            self.color_glyphs.push(color_glyphs(&font));
             self.fonts.push(font);
             font_id
         }
-    }
-
-    fn is_emoji(&self, font_id: FontId) -> bool {
-        self.has_color_glyphs
-            .get(font_id.0)
-            .copied()
-            .unwrap_or(false)
     }
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -580,7 +573,7 @@ impl AppleTextSystemState {
         if let Some(font) = self.sized_fonts.get(&key) {
             return font.clone();
         }
-        if self.sized_fonts.len() >= MAX_SIZED_FONTS {
+        if self.sized_fonts.len() >= MAX_FONT_SIZE_CACHE_ENTRIES {
             self.sized_fonts.clear();
         }
         let font = self.fonts[font_id.0]
@@ -639,45 +632,50 @@ impl AppleTextSystemState {
                 }
             }
         }
-        if let Some(first_run) = font_runs.first() {
-            let paragraph_style = self
-                .tab_paragraph_styles
-                .entry((first_run.font_id, font_size))
-                .or_insert_with(|| {
-                    let mut space = CFMutableAttributedString::new();
-                    space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
-                    let font = &self.fonts[first_run.font_id.0];
-                    unsafe {
-                        space.set_attribute(
-                            CFRange::init(0, 1),
-                            kCTFontAttributeName,
-                            &font.native_font().clone_with_font_size(font_size.into()),
-                        );
-                    }
-                    let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
-                    let interval = 4.0 * space.get_typographic_bounds().width;
-                    let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
-                    let tab_stops = tab_stops.as_concrete_TypeRef();
-                    let settings = [
-                        CTParagraphStyleSetting {
-                            spec: CTParagraphStyleSpecifier::TabStops,
-                            valueSize: std::mem::size_of_val(&tab_stops),
-                            value: NonNull::from(&tab_stops).cast(),
-                        },
-                        CTParagraphStyleSetting {
-                            spec: CTParagraphStyleSpecifier::DefaultTabInterval,
-                            valueSize: std::mem::size_of_val(&interval),
-                            value: NonNull::from(&interval).cast(),
-                        },
-                    ];
-                    let paragraph_style =
-                        unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
-                    TabParagraphStyle(unsafe {
-                        CFType::wrap_under_get_rule(
-                            (&*paragraph_style as *const CTParagraphStyle).cast(),
-                        )
-                    })
-                });
+        if text.contains('\t')
+            && let Some(first_run) = font_runs.first()
+        {
+            let key = (first_run.font_id, font_size);
+            if self.tab_paragraph_styles.len() >= MAX_FONT_SIZE_CACHE_ENTRIES
+                && !self.tab_paragraph_styles.contains_key(&key)
+            {
+                self.tab_paragraph_styles.clear();
+            }
+            let paragraph_style = self.tab_paragraph_styles.entry(key).or_insert_with(|| {
+                let mut space = CFMutableAttributedString::new();
+                space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
+                let font = &self.fonts[first_run.font_id.0];
+                unsafe {
+                    space.set_attribute(
+                        CFRange::init(0, 1),
+                        kCTFontAttributeName,
+                        &font.native_font().clone_with_font_size(font_size.into()),
+                    );
+                }
+                let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
+                let interval = 4.0 * space.get_typographic_bounds().width;
+                let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
+                let tab_stops = tab_stops.as_concrete_TypeRef();
+                let settings = [
+                    CTParagraphStyleSetting {
+                        spec: CTParagraphStyleSpecifier::TabStops,
+                        valueSize: std::mem::size_of_val(&tab_stops),
+                        value: NonNull::from(&tab_stops).cast(),
+                    },
+                    CTParagraphStyleSetting {
+                        spec: CTParagraphStyleSpecifier::DefaultTabInterval,
+                        valueSize: std::mem::size_of_val(&interval),
+                        value: NonNull::from(&interval).cast(),
+                    },
+                ];
+                let paragraph_style =
+                    unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
+                TabParagraphStyle(unsafe {
+                    CFType::wrap_under_get_rule(
+                        (&*paragraph_style as *const CTParagraphStyle).cast(),
+                    )
+                })
+            });
             unsafe {
                 string.set_attribute(
                     CFRange::init(0, string.char_len()),
@@ -729,7 +727,7 @@ impl AppleTextSystemState {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
                     index: ix_converter.utf8_ix,
-                    is_emoji: self.is_emoji(font_id),
+                    is_emoji: self.color_glyphs[font_id.0].contains(GlyphId(glyph_id.into())),
                 });
             }
         }
@@ -775,15 +773,9 @@ impl<'a> StringIndexConverter<'a> {
     }
 }
 
-fn has_color_glyphs(font: &FontKitFont) -> bool {
-    const fn tag(bytes: &[u8; 4]) -> u32 {
-        u32::from_be_bytes(*bytes)
-    }
-
+fn color_glyphs(font: &FontKitFont) -> ColorGlyphs {
     let font = font.native_font();
-    font.get_font_table(tag(b"COLR")).is_some()
-        || font.get_font_table(tag(b"CBDT")).is_some()
-        || font.get_font_table(tag(b"sbix")).is_some()
+    ColorGlyphs::from_font_tables(|tag| font.get_font_table(u32::from_be_bytes(*tag)))
 }
 
 fn font_kit_metrics_to_metrics(metrics: Metrics) -> FontMetrics {
@@ -894,7 +886,7 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
-    use super::MAX_SIZED_FONTS;
+    use super::MAX_FONT_SIZE_CACHE_ENTRIES;
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use gpui::{
@@ -916,11 +908,15 @@ mod tests {
             ])
             .unwrap();
 
-        let monochrome_id = fonts.font_id(&font("Lilex")).unwrap();
-        let color_id = fonts.font_id(&font("GpuiTestColor")).unwrap();
-        let state = fonts.0.read();
-        assert!(!state.is_emoji(monochrome_id));
-        assert!(state.is_emoji(color_id));
+        let font_id = fonts.font_id(&font("GpuiTestColor")).unwrap();
+        let layout = fonts.layout_line("AB", px(16.0), &[FontRun { font_id, len: 2 }]);
+        let glyphs: Vec<_> = layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.id, glyph.is_emoji))
+            .collect();
+        assert_eq!(glyphs, [(GlyphId(1), true), (GlyphId(2), false)]);
     }
 
     #[test]
@@ -1010,6 +1006,8 @@ mod tests {
         for font_id in font_ids {
             for font_size in [px(12.), px(24.)] {
                 fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
+                assert_eq!(fonts.0.read().tab_paragraph_styles.len(), entry_count);
+                fonts.layout_line("\t", font_size, &[FontRun { font_id, len: 1 }]);
                 entry_count += 1;
                 let style = {
                     let state = fonts.0.read();
@@ -1041,6 +1039,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tab_paragraph_style_cache_is_bounded_during_font_size_changes() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for step in 0..=MAX_FONT_SIZE_CACHE_ENTRIES {
+            let size = px(12.0 + step as f32 / 64.0);
+            fonts.layout_line("\t", size, &[FontRun { font_id, len: 1 }]);
+        }
+        let state = fonts.0.read();
+        assert!(state.tab_paragraph_styles.len() <= MAX_FONT_SIZE_CACHE_ENTRIES);
+        assert!(
+            !state
+                .tab_paragraph_styles
+                .contains_key(&(font_id, px(12.0)))
+        );
     }
 
     #[test]
@@ -1135,11 +1150,11 @@ mod tests {
     fn test_layout_line_bounds_its_sized_fonts() {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-        for step in 0..MAX_SIZED_FONTS + 10 {
+        for step in 0..MAX_FONT_SIZE_CACHE_ENTRIES + 10 {
             let size = px(10. + step as f32 / 64.);
             fonts.layout_line("a", size, &[FontRun { font_id, len: 1 }]);
         }
-        assert!(fonts.0.read().sized_fonts.len() <= MAX_SIZED_FONTS);
+        assert!(fonts.0.read().sized_fonts.len() <= MAX_FONT_SIZE_CACHE_ENTRIES);
     }
 
     #[test]
