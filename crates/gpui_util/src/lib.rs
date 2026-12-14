@@ -192,6 +192,7 @@ pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
     static GPUI_MEASUREMENTS: OnceLock<bool> = OnceLock::new();
     let gpui_measurements = GPUI_MEASUREMENTS.get_or_init(|| {
         env::var("GPUI_MEASUREMENTS")
+            .or_else(|_| env::var("ZED_MEASUREMENTS"))
             .map(|measurements| measurements == "1" || measurements == "true")
             .unwrap_or(false)
     });

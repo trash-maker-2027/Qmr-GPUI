@@ -47,6 +47,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: `Application::with_font_defaults` configures bundled fonts for text and SVG rendering, including legacy family aliases.
+- gpui_platform_windows: `Window::on_windows_keyboard` preserves native key events, delayed characters and releases across shortcut handling and replay.
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
@@ -54,6 +56,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: Honor the existing `ZED_HEADLESS`, `ZED_DEVICE_ID`, `ZED_FONTS_*` and `ZED_MEASUREMENTS` settings when the corresponding `GPUI_*` setting is absent.
 - gpui: Fail to load images that would decode to more than 512 MiB, or to more than 128 MiB per animation frame, instead of allocating memory for them. ([#291](https://github.com/zed-industries/gpui/pull/291))
 - gpui_platform_apple: Debug builds that compile `test-support` no longer turn off `framebufferOnly` on window layers, so they present windows the same way release builds do. `Window::render_to_image` renders offscreen and never needed it. ([#354](https://github.com/zed-industries/gpui/pull/354))
 - gpui: No longer depends on `regex`. SVG text picks an emoji font using `icu_properties`, already a dependency through `url`, which also recognizes the emoji added in Unicode 17.
@@ -64,6 +67,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui: When the last window closes, wait for pending replacement windows before quitting, including opens that fail or are cancelled.
+- gpui_renderer_wgpu, gpui_platform_apple: Choose the color atlas per glyph so monochrome outlines in mixed color fonts render correctly.
+- gpui_platform_windows, gpui_platform_apple: Bound tab-stop caches when changing font sizes.
 - gpui_platform_windows: Kern text and position marks like macOS and Linux. DirectWrite applied only the ligature features gpui listed, so pairs such as "AV" and "To" kept their unkerned spacing, and fonts lost their `curs`, `abvm` and `blwm` positioning outside the scripts DirectWrite applies them to. Setting one of these font features to 0 still turns it off, except where DirectWrite requires it, such as `curs` in Arabic. ([#377](https://github.com/zed-industries/gpui/pull/377))
 - gpui_platform_linux: `Window::request_attention` asks the compositor to mark the window as wanting attention on Wayland, where it did nothing. ([#307](https://github.com/zed-industries/gpui/pull/307))
 - gpui_platform_windows: Omit the hidden native `TitleBar` from the Windows UI Automation tree when a window draws its own titlebar (`appears_transparent: true` or `titlebar: None`), so offscreen native Minimize/Maximize/Close buttons no longer duplicate custom caption buttons. ([#322](https://github.com/zed-industries/gpui/pull/322))

@@ -324,14 +324,24 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     fn device_id_filter() -> Option<u32> {
-        match std::env::var("GPUI_DEVICE_ID") {
+        let (name, value) = match std::env::var("GPUI_DEVICE_ID") {
+            Err(std::env::VarError::NotPresent) => {
+                ("ZED_DEVICE_ID", std::env::var("ZED_DEVICE_ID"))
+            }
+            value => ("GPUI_DEVICE_ID", value),
+        };
+        match value {
             Ok(value) => parse_pci_id(&value)
-                .context("Failed to parse device ID from `GPUI_DEVICE_ID` environment variable")
+                .with_context(|| {
+                    format!("Failed to parse device ID from `{name}` environment variable")
+                })
                 .log_err(),
             Err(std::env::VarError::NotPresent) => None,
             error => {
                 error
-                    .context("Failed to read value of `GPUI_DEVICE_ID` environment variable")
+                    .with_context(|| {
+                        format!("Failed to read value of `{name}` environment variable")
+                    })
                     .log_err();
                 None
             }
@@ -541,7 +551,7 @@ impl WgpuContext {
         }
 
         if let Some(device_id) = device_id_filter {
-            log::info!("GPUI_DEVICE_ID filter: {:#06x}", device_id);
+            log::info!("GPU device ID filter: {:#06x}", device_id);
         }
 
         Self::sort_adapters(&mut adapters, device_id_filter, compositor_gpu);

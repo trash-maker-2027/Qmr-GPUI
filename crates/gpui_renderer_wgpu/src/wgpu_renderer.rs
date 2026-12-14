@@ -2835,6 +2835,7 @@ impl RenderingParameters {
         use std::env;
 
         let gamma = env::var("GPUI_FONTS_GAMMA")
+            .or_else(|_| env::var("ZED_FONTS_GAMMA"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.8_f32)
@@ -2842,12 +2843,14 @@ impl RenderingParameters {
         let gamma_ratios = get_gamma_correction_ratios(gamma);
 
         let grayscale_enhanced_contrast = env::var("GPUI_FONTS_GRAYSCALE_ENHANCED_CONTRAST")
+            .or_else(|_| env::var("ZED_FONTS_GRAYSCALE_ENHANCED_CONTRAST"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.0_f32)
             .max(0.0);
 
         let subpixel_enhanced_contrast = env::var("GPUI_FONTS_SUBPIXEL_ENHANCED_CONTRAST")
+            .or_else(|_| env::var("ZED_FONTS_SUBPIXEL_ENHANCED_CONTRAST"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.5_f32)
