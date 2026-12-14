@@ -471,15 +471,21 @@ struct TraceScope {
     collector: FrameTimingCollector,
     journal_collector: ForegroundJournalCollector,
     _trace_guard: profiler::TraceGuard,
+    #[cfg(test)]
+    _setting_guard: parking_lot::RwLockReadGuard<'static, ()>,
 }
 
 impl TraceScope {
     fn start(journal_collector: ForegroundJournalCollector) -> Self {
+        #[cfg(test)]
+        let setting_guard = profiler::TEST_TRACE_SETTING.read_recursive();
         let trace_guard = profiler::trace_scope();
         Self {
             collector: FrameTimingCollector::for_current_thread(),
             journal_collector,
             _trace_guard: trace_guard,
+            #[cfg(test)]
+            _setting_guard: setting_guard,
         }
     }
 

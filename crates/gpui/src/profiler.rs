@@ -749,6 +749,10 @@ const TRACE_SETTING_ENABLED: u64 = 1 << 63;
 const TRACE_SCOPE_COUNT_MASK: u64 = TRACE_SETTING_ENABLED - 1;
 static TRACE_STATE: AtomicU64 = AtomicU64::new(0);
 
+// Tests disabling process-wide tracing must wait for concurrent benchmark scopes to finish.
+#[cfg(all(test, feature = "profiler"))]
+pub(crate) static TEST_TRACE_SETTING: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
 /// Enables or disables profiler trace collection at runtime.
 ///
 /// When transitioning from enabled to disabled, `add_task_timing` becomes
@@ -1752,7 +1756,6 @@ impl FrameTimingCollector {
 #[cfg(all(test, feature = "profiler"))]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
 
     #[test]
     fn interruptions_drop_latency_samples_but_hiding_keeps_draw_work() {
@@ -2124,6 +2127,7 @@ mod tests {
     #[cfg(feature = "bench-support")]
     #[test]
     fn benchmark_collector_ignores_draws_from_other_threads() {
+        let _setting = TEST_TRACE_SETTING.read();
         let _scope = trace_scope();
         let window_id = WindowId::from(0xB3AC);
         let mut local = FrameTimingCollector::for_current_thread();
@@ -2354,18 +2358,15 @@ mod tests {
     }
 
     const FRAME: Duration = Duration::from_millis(16);
-    static TRACE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct TraceTestGuard {
         was_enabled: bool,
-        _lock: MutexGuard<'static, ()>,
+        _lock: parking_lot::RwLockWriteGuard<'static, ()>,
     }
 
     impl TraceTestGuard {
         fn new() -> Self {
-            let lock = TRACE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let lock = TEST_TRACE_SETTING.write();
             let was_enabled = trace_enabled();
             set_trace_enabled(false);
             Self {
