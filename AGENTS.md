@@ -1,5 +1,15 @@
 # Working on GPUI
 
+## QMR fork
+
+This checkout tracks `trash-maker-2027/Qmr-GPUI`. Start changes at `origin/dev`.
+Only push branches or open pull requests on this fork, targeting `dev`. The
+`zed-industries/gpui` remote is fetch-only. Do not publish crates or submit
+changes to upstream. The editor lives in `trash-maker-2027/Qmr-Zed` and pins
+these packages together by Git commit.
+
+## Upstream guidance
+
 These are traps that past changes fell into. For how GPUI works, read the code
 and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 

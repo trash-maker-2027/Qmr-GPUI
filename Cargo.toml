@@ -26,7 +26,7 @@ members = [
 version = "0.3.0"
 publish = false
 edition = "2024"
-repository = "https://github.com/zed-industries/gpui"
+repository = "https://github.com/trash-maker-2027/Qmr-GPUI"
 
 [workspace.dependencies]
 bench_metrics = { path = "crates/bench_metrics", package = "gpui_bench_metrics", version = "=0.3.0" }

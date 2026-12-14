@@ -1,3 +1,31 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
+# QMR GPUI
+
+This is [QMR Zed](https://github.com/trash-maker-2027/Qmr-Zed)'s fork of
+[GPUI](https://github.com/zed-industries/gpui). It is consumed as a Git
+dependency at a specific commit, not published to crates.io. Use `dev` as the
+base and target for QMR changes.
+
+The initial `dev` base is the [revision used by Zed](https://github.com/zed-industries/gpui/commit/66c3bc717f3930b216031296cecaadd5b5f78767).
+It still provides the screen-capture API used by QMR Zed's collaboration UI.
+Keep native keyboard handling, window lifetime and font rendering here; keep
+terminal protocols, font assets and GitHub release downloads in QMR Zed.
+
+Before updating the editor, push the GPUI branch to this fork and test it:
+
+```sh
+cargo test --locked --workspace --lib --tests
+cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
+```
+
+Update the editor's GPUI dependencies together, using the same full commit
+ID in `Cargo.toml` and refreshing `Cargo.lock`. Merge GPUI first. If its commit
+ID changes during review, update the editor pin again before merging it.
+
+The upstream documentation follows.
+
 # GPUI
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)
