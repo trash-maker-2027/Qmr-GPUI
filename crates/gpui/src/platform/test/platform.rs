@@ -31,6 +31,10 @@ pub(crate) struct TestPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
 
+    #[cfg(test)]
+    pub(crate) quit_count: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) fail_next_window_open: Cell<bool>,
     pub(crate) active_window: RefCell<Option<TestWindow>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
@@ -249,6 +253,10 @@ impl TestPlatform {
             active_cursor: Default::default(),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
+            #[cfg(test)]
+            quit_count: Cell::default(),
+            #[cfg(test)]
+            fail_next_window_open: Cell::default(),
             active_window: Default::default(),
             expect_restart: Default::default(),
             current_clipboard_item: Mutex::new(None),
@@ -533,7 +541,10 @@ impl Platform for TestPlatform {
         unimplemented!()
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        #[cfg(test)]
+        self.quit_count.set(self.quit_count.get() + 1);
+    }
 
     fn restart(&self, path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
         if let Some(tx) = self.expect_restart.take() {
@@ -606,6 +617,10 @@ impl Platform for TestPlatform {
         handle: AnyWindowHandle,
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn crate::PlatformWindow>> {
+        #[cfg(test)]
+        if self.fail_next_window_open.replace(false) {
+            anyhow::bail!("simulated platform window failure");
+        }
         let renderer = match self.headless_renderer_factory.as_ref() {
             Some(factory) => factory()?,
             None => None,

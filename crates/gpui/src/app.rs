@@ -538,6 +538,16 @@ pub enum QuitMode {
     Explicit,
 }
 
+impl QuitMode {
+    fn quits_on_last_window_closed(self) -> bool {
+        match self {
+            Self::Explicit => false,
+            Self::LastWindowClosed => true,
+            Self::Default => !cfg!(target_os = "macos"),
+        }
+    }
+}
+
 /// Controls when GPUI hides the mouse cursor in response to keyboard input.
 ///
 /// Restoration on mouse motion is handled by the platform layer; this enum
@@ -948,6 +958,25 @@ impl GpuiMode {
     }
 }
 
+// All outstanding opens share this guard, including tasks cancelled before their first poll.
+// A successful open disarms the quit requested by a previous last-window close.
+#[derive(Default)]
+struct PendingWindowOpens {
+    deferred_quit: Cell<Option<Weak<dyn Platform>>>,
+}
+
+impl Drop for PendingWindowOpens {
+    fn drop(&mut self) {
+        if let Some(platform) = self
+            .deferred_quit
+            .take()
+            .and_then(|platform| platform.upgrade())
+        {
+            platform.quit();
+        }
+    }
+}
+
 struct PlatformOwnedDrag {
     source_window: WindowId,
     state: PlatformOwnedDragState,
@@ -980,6 +1009,7 @@ pub struct App {
     pub(crate) entities: EntityMap,
     pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
+    pending_window_opens: Weak<PendingWindowOpens>,
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
@@ -1133,6 +1163,7 @@ impl App {
                 entities,
                 new_entity_observers: SubscriberSet::new(),
                 windows: SlotMap::with_key(),
+                pending_window_opens: Weak::new(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
                 focus_handles: Arc::new(RwLock::new(FocusMap::default())),
@@ -1375,6 +1406,7 @@ impl App {
     /// [`SHUTDOWN_TIMEOUT`] to complete. WebAssembly runs them asynchronously as best-effort cleanup
     /// because its event-loop thread cannot block.
     pub fn shutdown(&mut self) {
+        self.cancel_deferred_quit();
         // Requested first so the final hang poll overlaps with the quit
         // handlers. It's awaited alongside them, within `SHUTDOWN_TIMEOUT`.
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1455,7 +1487,14 @@ impl App {
 
     /// Gracefully quit the application via the platform's standard routine.
     pub fn quit(&self) {
+        self.cancel_deferred_quit();
         self.platform.quit();
+    }
+
+    fn cancel_deferred_quit(&self) {
+        if let Some(requests) = self.pending_window_opens.upgrade() {
+            requests.deferred_quit.set(None);
+        }
     }
 
     /// Switches the platform between headless and windowed modes.
@@ -1774,7 +1813,13 @@ impl App {
         if self.quitting {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
+        let requests = self.pending_window_opens.upgrade().unwrap_or_else(|| {
+            let requests = Rc::new(PendingWindowOpens::default());
+            self.pending_window_opens = Rc::downgrade(&requests);
+            requests
+        });
         self.spawn(async move |cx: &mut AsyncApp| {
+            let _pending_open = requests;
             cx.update(|cx| {
                 if cx.quitting {
                     anyhow::bail!("app is quitting");
@@ -1817,6 +1862,7 @@ impl App {
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                    cx.cancel_deferred_quit();
                     Ok(handle)
                 }
                 Err(e) => {
@@ -2360,6 +2406,9 @@ impl App {
     /// By default, [`QuitMode::Default`] is used.
     pub fn set_quit_mode(&mut self, mode: QuitMode) {
         self.quit_mode = mode;
+        if !mode.quits_on_last_window_closed() {
+            self.cancel_deferred_quit();
+        }
     }
 
     /// Sets whether the application participates in the system's foreground UI.
@@ -3588,14 +3637,14 @@ impl App {
                         true
                     });
 
-                    let quit_on_empty = match cx.quit_mode {
-                        QuitMode::Explicit => false,
-                        QuitMode::LastWindowClosed => true,
-                        QuitMode::Default => cfg!(not(target_os = "macos")),
-                    };
-
-                    if quit_on_empty && cx.windows.is_empty() {
-                        cx.quit();
+                    if cx.windows.is_empty() && cx.quit_mode.quits_on_last_window_closed() {
+                        if let Some(requests) = cx.pending_window_opens.upgrade() {
+                            requests
+                                .deferred_quit
+                                .set(Some(Rc::downgrade(&cx.platform)));
+                        } else {
+                            cx.quit();
+                        }
                     }
                 } else {
                     cx.windows.get_mut(window_id)?.replace(window);
