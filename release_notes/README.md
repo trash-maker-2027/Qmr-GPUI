@@ -47,10 +47,11 @@ from the repository root with Node.js 22.23.4 or newer. No packages needed.
 ## Previewing an upgrade between Git commits
 
 If you pin GPUI to a Git revision, run `./script/release-notes preview OLD..NEW`
-with your current and target commit SHAs. For example, to upgrade to `HEAD`:
+with your current and target commit SHAs. For example, from the original QMR
+GPUI pin to the current fork revision:
 
 ```sh
-./script/release-notes preview b8373bb27291..HEAD
+./script/release-notes preview 1c184b4e7f07..HEAD
 ```
 
 Use commits on the same first-parent history. The preview includes fragments

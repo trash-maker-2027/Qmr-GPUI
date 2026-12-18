@@ -124,7 +124,11 @@ jobs:
       - run: cargo update --locked --workspace
       - run: ./script/check-licenses
       - run: cargo deny --locked check licenses --config script/licenses/deny.toml
-      - if: github.event_name == 'pull_request'
+      # GitHub's dependency graph is unavailable on this fork. Check the
+      # full locked Rust graph instead, including transitive dependencies.
+      - if: github.event_name == 'pull_request' && github.repository == 'trash-maker-2027/Qmr-GPUI'
+        run: cargo deny --locked check advisories --warn unmaintained --config script/licenses/deny.toml
+      - if: github.event_name == 'pull_request' && github.repository != 'trash-maker-2027/Qmr-GPUI'
         uses: actions/dependency-review-action@67d4f4bd7a9b17a0db54d2a7519187c65e339de8
         with: { license-check: false }
 
