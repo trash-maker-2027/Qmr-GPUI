@@ -1641,6 +1641,32 @@ fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {
 }
 
 #[test]
+fn adding_a_fallback_family_refreshes_previously_resolved_fonts() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let primary = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
+        ..font("GpuiTestColor")
+    };
+    let original = system.font_id(&primary)?;
+    let original_glyph = expected_glyph(&*system, original, 'A');
+    assert!(original_glyph.is_some());
+
+    system.add_fonts(vec![Cow::Borrowed(FALLBACK_REGULAR)])?;
+    let font_id = system.font_id(&primary)?;
+    let regular = system.font_id(&font("GpuiTestFallback"))?;
+    let fallback = system
+        .fallback_font(font_id, 'y', &[])
+        .context("missing fallback for y")?;
+    let expected = expected_glyph(&*system, regular, 'y');
+    assert_eq!(expected_glyph(&*system, fallback, 'y'), expected);
+    let layout = system.layout_line("Ay", px(16.), &[FontRun { font_id, len: 2 }]);
+    assert_eq!(shaped_glyph_at(&*system, &layout, 1), expected);
+    assert_eq!(expected_glyph(&*system, original, 'A'), original_glyph);
+    Ok(())
+}
+
+#[test]
 fn adding_the_same_fonts_twice_keeps_one_family_and_its_fallbacks() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     for _ in 0..2 {

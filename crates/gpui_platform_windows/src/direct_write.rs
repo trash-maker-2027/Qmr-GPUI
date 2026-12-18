@@ -479,6 +479,9 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         fonts: Vec<Cow<'static, [u8]>>,
     ) -> Result<()> {
+        if fonts.is_empty() {
+            return Ok(());
+        }
         for font_data in fonts {
             match font_data {
                 Cow::Borrowed(data) => unsafe {
@@ -508,6 +511,9 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        // Cached fallback objects refer to the previous collection. Existing
+        // layouts still need their FontIds, so invalidate only the selection.
+        self.font_to_font_id.clear();
 
         Ok(())
     }

@@ -432,8 +432,14 @@ impl AppleTextSystemState {
                 faces.push(face);
             }
         }
-        self.memory_source.add_fonts(handles.into_iter())?;
-        self.added_faces.extend(faces);
+        if !handles.is_empty() {
+            self.memory_source.add_fonts(handles.into_iter())?;
+            self.added_faces.extend(faces);
+            // A previously resolved font may now have a different Core Text
+            // cascade. Keep existing IDs valid for layouts already in use.
+            self.font_selections.clear();
+            self.font_ids_by_font_key.clear();
+        }
         Ok(())
     }
 
