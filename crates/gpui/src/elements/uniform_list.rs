@@ -807,6 +807,43 @@ mod test {
     }
 
     #[gpui::test]
+    fn base_handle_reveals_rows_inside_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for flipped in [false, true] {
+            let handle = UniformListScrollHandle::new();
+            let base = handle.0.borrow().base_handle.clone();
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            let draw = |cx: &mut VisualTestContext| {
+                rows.borrow_mut().clear();
+                cx.draw(point(px(3.), px(40.)), size(px(100.), px(100.)), |_, cx| {
+                    cx.new(|_| TestList {
+                        handle: handle.clone(),
+                        count: 100,
+                        row: px(10.),
+                        padding: px(10.),
+                        flipped,
+                        rows: rows.clone(),
+                    })
+                    .into_any_element()
+                });
+            };
+            draw(cx);
+            base.set_offset(point(px(0.), px(0.)));
+            let target = if flipped { 89 } else { 10 };
+            base.scroll_to_item(target);
+            draw(cx);
+            assert_eq!(rows.borrow().last(), Some(&(target, px(120.))));
+            assert_eq!(base.offset().y, px(-30.));
+
+            base.set_offset(point(px(0.), px(-150.)));
+            base.scroll_to_item(target);
+            draw(cx);
+            assert!(rows.borrow().contains(&(target, px(50.))));
+            assert_eq!(base.offset().y, px(-100.));
+        }
+    }
+
+    #[gpui::test]
     fn bottom_offset_reserves_rows_below_the_target(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let handle = UniformListScrollHandle::new();

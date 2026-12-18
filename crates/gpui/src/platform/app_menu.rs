@@ -346,6 +346,8 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys([
                 KeyBinding::new("ctrl-a", Run, Some("Root > Left")),
+                KeyBinding::new("ctrl-e", Run, Some("Root > Left")),
+                KeyBinding::new("ctrl-a", Run, Some("Right")),
                 KeyBinding::new("ctrl-c", Run, Some("Right")),
                 KeyBinding::new("ctrl-d", Run, Some("Right")),
                 KeyBinding::new("ctrl-b", Run, Some("Right")),
@@ -354,7 +356,7 @@ mod tests {
             cx.set_menus([Menu::new("App").items([MenuItem::action("Run", Run)])]);
         });
         let window = cx.add_window(|_, cx| Panes([cx.focus_handle(), cx.focus_handle()]));
-        for (index, key) in [(0, "a"), (1, "d"), (0, "a")] {
+        for (index, key) in [(0, "e"), (1, "d"), (0, "e")] {
             window
                 .update(cx, |panes, window, cx| {
                     window.activate_window();

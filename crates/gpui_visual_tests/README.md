@@ -22,35 +22,7 @@ scene's variants in `catalog()` leave out images that would repeat others, and a
 came from. Narrow the run with `--scene NAME`, `--scale FACTOR` and `--backdrop light|dark`,
 each of which may repeat, and choose the directory with `--out DIR`.
 
-## The daily comparison
-
-The Visual workflow (`.github/workflows/visual.yml`) runs once a day on `main`, not on pull
-requests or the merge queue. It runs this crate's tests, renders the catalog on Linux, macOS and
-Windows, and uploads each platform's images as a `visual-scenes-<os>` artifact. Then
-`compare_scenes` compares them with a baseline in two ways:
-
-- Each platform's images with the same platform's baseline images. Rendering is deterministic,
-  so any pixel that changed by more than 2 in a channel fails.
-- Each pair of platforms with each other. Platforms antialias text differently, so their images
-  never match. Instead, the share of pixels that differ between two platforms by more than 32 in
-  a channel is compared with the same share in the baseline, and fails when it grew by more
-  than 0.1% of the image: a change that made the platforms less alike.
-
-New and removed images are reported without failing. The job summary lists every difference
-along with each platform's commit and runner image, since a runner image update can change
-pixels without any change to GPUI. The `visual-report` artifact holds `report.json` and the
-baseline, current and difference images behind each comparison failure. Invariant failures
-have a separate `visual-invariants-<os>` artifact with the expected and actual images and,
-when their dimensions match, the difference image.
-
-The baseline changes only when someone promotes a run's images. After checking a run's
-differences, start the Visual workflow by hand with `promote_run` set to that run's ID, which
-the run's summary names. Every run uploads the baseline it compared against as its own
-`visual-baseline` artifact, kept for a week, so the baseline lives on as long as the daily run
-keeps running. If every copy has expired, the images of the newest run that passed become the
-baseline, since they matched the baseline of their day; those are kept for 30 days. Before the
-first baseline exists, the workflow saves the images only if every platform passes its tests
-and renders. The job summary and `report.md` say whether the upload succeeded.
+## Compare renders
 
 To compare two sets of images locally, put each platform's directory under one directory per
 set and run:
@@ -61,40 +33,15 @@ cargo run -p gpui_visual_tests --release --bin compare_scenes -- --baseline DIR 
 
 `compare_scenes` doesn't need the `test-support` feature, so it builds without GPUI.
 
-## The site
-
-After each run on main, the Visual workflow publishes a site to GitHub Pages, at
-<https://zed-industries.github.io/gpui/>. It shows:
-
-- The runs whose reports are still kept, with charts of failing findings per run and of how
-  much the platforms differ from each other, averaged over all images.
-- Each run's findings, with the baseline, current and difference images side by side, as a
-  swipe, blinking, or as a difference computed in the browser at a tolerance you choose.
-- An Images browser for the whole suite. Compare selected platforms in the newest run or
-  the baseline, each platform against its baseline, or any two render sets. Show originals,
-  differences, both, swipe or blink. Click an image to inspect a pair, step through the
-  filtered results with the arrows and press Escape to return to the same scroll position.
-
-Use **Highest % changed** to see the largest differences first, relative to image size.
-You can also rank by changed pixel count or maximum channel difference. Click the score
-beside an image to inspect the difference for its worst selected pair. Only identical means
-all selected pairs match at the chosen tolerance. Missing images and size mismatches count
-as differences. The URL includes the query and focused image. The site build writes a
-histogram of maximum channel differences per pair to `data/comparisons.json`, so changing
-tolerance doesn't require downloading the whole suite of PNGs.
-
-`.github/scripts/visual-site.sh` builds the site from the pages in `site/` and the artifacts of
-the runs on main that GitHub still keeps. Older runs keep only their `report.json` once the
-site holds 600 MB of images. To try the pages locally, install Pillow with
-`python3 -m pip install -r .github/scripts/visual-site-requirements.txt` in a virtual
-environment, then run the script with `GH_TOKEN` and
-`GITHUB_REPOSITORY` set, and serve the directory it wrote, for example with
-`python3 -m http.server`.
+The [upstream Visual workflow](https://github.com/zed-industries/gpui/blob/d515a5c87e7c46db8db2478ec22cfea301f6e549/.github/workflows/visual.yml)
+runs scheduled comparisons and publishes the [upstream site](https://zed-industries.github.io/gpui/).
+This fork includes the viewer and local tests, but does not run that workflow.
+Run `node --test crates/gpui_visual_tests/tests/suite.test.mjs` to check the viewer.
 
 ## Invariant tests
 
 `cargo test -p gpui_visual_tests` checks properties that hold without a reference image. These
-tests are slow, so only the daily Visual workflow runs them in CI:
+tests can take several minutes:
 
 - Rendering a scene twice gives identical images.
 - Moving a scene by whole device pixels moves its pixels, within a small tolerance for gradient

@@ -425,13 +425,15 @@ fn font_smoothing_allowed_by_user() -> bool {
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
+        let mut faces = Vec::new();
         for bytes in fonts {
-            for (handle, added_face) in fonts_in_data(bytes)? {
+            for (handle, face) in fonts_in_data(bytes)? {
                 handles.push(handle);
-                self.added_faces.push(added_face);
+                faces.push(face);
             }
         }
         self.memory_source.add_fonts(handles.into_iter())?;
+        self.added_faces.extend(faces);
         Ok(())
     }
 
@@ -1165,6 +1167,19 @@ mod tests {
             reopened.get_string_by_name_key(CTFontNameSpecifier::PostScript),
             native.get_string_by_name_key(CTFontNameSpecifier::PostScript),
         );
+    }
+
+    #[test]
+    fn failed_font_batch_does_not_leave_fallback_faces() {
+        let system = AppleTextSystem::new();
+        let valid: &'static [u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        let result = system.add_fonts(vec![Cow::Borrowed(valid), Cow::Borrowed(b"invalid font")]);
+        assert!(result.is_err());
+        assert!(system.state.read().added_faces.is_empty());
+
+        system.add_fonts(vec![Cow::Borrowed(valid)]).unwrap();
+        assert_eq!(system.state.read().added_faces.len(), 1);
+        assert!(system.font_id(&font("GpuiTestColor")).is_ok());
     }
 
     #[test]

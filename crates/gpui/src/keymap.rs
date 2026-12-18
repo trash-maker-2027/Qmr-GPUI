@@ -140,10 +140,14 @@ impl Keymap {
         context: &'a [KeyContext],
     ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
         self.bindings_for_action(action).filter(move |binding| {
-            self.bindings_for_input(binding.keystrokes(), context)
-                .0
+            let (matches, _) = self.resolve_bindings_for_input(
+                binding.keystrokes(),
+                context,
+                self.bindings().enumerate().rev(),
+            );
+            matches
                 .first()
-                .is_some_and(|winner| winner.action().partial_eq(action))
+                .is_some_and(|(_, winner)| std::ptr::eq(*winner, *binding))
         })
     }
 

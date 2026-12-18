@@ -94,25 +94,9 @@ and links to them from the summary. The filename without `.md` becomes the
 public anchor. Don't rename it after merging or reuse an existing migration ID.
 The title can change without breaking links.
 
-## Cutting a release
+## Upstream releases
 
-Follow the [GPUI release runbook](../RELEASING.md) for the full process,
-including publishing to crates.io from Zed. This step only assembles the notes.
-
-Start with a clean, complete checkout of the intended release commit and full Git
-history. From the repository root, run, for example:
-
-```sh
-./script/release-notes release 0.4.0 --date 2027-01-15
-```
-
-The command inserts the dated entries into `RELEASE_NOTES.md` and, when there
-are migrations, `docs/src/reference/migrations.md`. It removes consumed
-fragments. Review the diff and include it in the release PR. The command
-doesn't commit, tag or publish. If the introducing commit lacks a `(#123)`
-suffix, verify attribution and commit a link at the end of the summary in
-the form ` ([#123](https://github.com/zed-industries/gpui/pull/123))`.
-Entries imported from the previous format already carry their original links.
-
-After merging, [verify the website and announce the release](../RELEASING.md#5-verify-and-announce)
-once the crates have been published.
+QMR Zed pins this fork by Git revision. Use the preview command above to
+inspect changes. Publishing crates and announcing releases are part of the
+[upstream GPUI release process](https://github.com/zed-industries/gpui/blob/d515a5c87e7c46db8db2478ec22cfea301f6e549/RELEASING.md),
+not part of this fork's workflow.

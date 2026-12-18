@@ -3940,7 +3940,12 @@ impl ScrollHandle {
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
-                let viewport = state.bounds.map(PrecisePixels::from);
+                let mut viewport = state.bounds.map(PrecisePixels::from);
+                if let ChildBounds::Uniform(children) = &state.child_bounds {
+                    // Uniform lists lay out rows inside the border and padding.
+                    viewport.origin.y = children.first.top().into();
+                    viewport.size.height = children.viewport_height.into();
+                }
 
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
