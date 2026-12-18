@@ -133,6 +133,24 @@ impl Keymap {
         })
     }
 
+    /// Returns bindings that dispatch this action in the given context, in registration order.
+    pub fn bindings_for_action_in_context<'a>(
+        &'a self,
+        action: &'a dyn Action,
+        context: &'a [KeyContext],
+    ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
+        self.bindings_for_action(action).filter(move |binding| {
+            let (matches, _) = self.resolve_bindings_for_input(
+                binding.keystrokes(),
+                context,
+                self.bindings().enumerate().rev(),
+            );
+            matches
+                .first()
+                .is_some_and(|(_, winner)| std::ptr::eq(*winner, *binding))
+        })
+    }
+
     /// Returns all bindings that might match the input without checking context. The bindings
     /// returned in precedence order (reverse of the order they were added to the keymap).
     pub fn all_bindings_for_input(&self, input: &[Keystroke]) -> Vec<KeyBinding> {

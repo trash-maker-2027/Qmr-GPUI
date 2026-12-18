@@ -39,7 +39,7 @@ pub enum WindowsKeyKind {
 #[cfg(test)]
 mod tests;
 
-use super::{App, FocusHandle, FocusId, PlatformInput, Subscription, Window};
+use super::{App, FocusGeneration, FocusHandle, FocusId, PlatformInput, Subscription, Window};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::{
@@ -92,7 +92,7 @@ enum Destination {
 // Each press has its own identity even for repeated identical keystrokes.
 // Translation, release and shortcut replay all refer to that same press.
 pub(super) struct Press {
-    focus_generation: u64,
+    focus_generation: FocusGeneration,
     receiver: Rc<Receiver>,
     down: WindowsKeyEvent,
     destination: Cell<Destination>,
@@ -100,7 +100,7 @@ pub(super) struct Press {
 
 impl Press {
     fn new(
-        focus_generation: u64,
+        focus_generation: FocusGeneration,
         receiver: Rc<Receiver>,
         down: WindowsKeyEvent,
         destination: Destination,

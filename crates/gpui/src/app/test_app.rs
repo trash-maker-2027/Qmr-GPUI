@@ -28,8 +28,8 @@ use crate::{
     AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext,
     Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
+    PlatformTextSystem, Point, Render, Size, Task, TestDispatcher, TextSystem, Window,
+    WindowBounds, WindowHandle, WindowOptions, app::GpuiMode, platform::TestPlatform,
 };
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -77,16 +77,11 @@ impl TestApp {
         asset_source: Arc<dyn crate::AssetSource>,
     ) -> Self {
         let dispatcher = TestDispatcher::new(seed);
-        let arc_dispatcher = Arc::new(dispatcher.clone());
-        let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+        let foreground_executor = dispatcher.new_session_executor();
+        let background_executor = foreground_executor.background_executor();
         let platform = match platform_text_system.clone() {
-            Some(ts) => TestPlatform::with_text_system(
-                background_executor.clone(),
-                foreground_executor.clone(),
-                ts,
-            ),
-            None => TestPlatform::new(background_executor.clone(), foreground_executor.clone()),
+            Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),
+            None => TestPlatform::new(foreground_executor.clone()),
         };
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(
@@ -463,15 +458,8 @@ impl<V: 'static + Render> TestAppWindow<V> {
 
     /// Simulate an input event.
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
-        let platform_input = event.to_platform_input();
-        {
-            let mut app = self.app.borrow_mut();
-            let any_handle: AnyWindowHandle = self.handle.into();
-            app.update_window(any_handle, |_, window, cx| {
-                window.dispatch_event(platform_input, cx);
-            })
-            .unwrap();
-        }
+        crate::app::test_window(&self.app, self.handle.into())
+            .simulate_input(event.to_platform_input());
         self.background_executor.run_until_parked();
     }
 
@@ -578,6 +566,18 @@ mod tests {
             assert_eq!(counter.count, 1);
         });
 
+        drop(window);
+        app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn simulated_mouse_motion_restores_the_cursor() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(|_, _| crate::EmptyView);
+        app.platform.hide_cursor_until_mouse_moves();
+        assert!(!app.platform.is_cursor_visible());
+        window.simulate_mouse_move(crate::point(crate::px(10.), crate::px(10.)));
+        assert!(app.platform.is_cursor_visible());
         drop(window);
         app.update(|cx| cx.shutdown());
     }
