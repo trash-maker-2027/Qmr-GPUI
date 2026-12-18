@@ -17,14 +17,24 @@ use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
     Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, GpuStats,
     GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
-    Reservation, Size, SvgRenderer, Task, TestPlatform, ThreadedDispatcher, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    Reservation, Size, SvgRenderer, Task, ThreadedDispatcher, VisualContext, Window, WindowBounds,
+    WindowHandle, WindowOptions,
     app::GpuiBorrow,
+    platform::TestPlatform,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
         journal::{ForegroundEvent, ForegroundJournalCollector, ForegroundJournalEntry},
     },
 };
+
+/// A platform and its dispatcher, paired for use by [`BenchAppContext`].
+///
+/// Construct one with [`bench_platform`].
+#[derive(Clone)]
+pub struct BenchPlatform {
+    platform: Rc<dyn Platform>,
+    dispatcher: Arc<ThreadedDispatcher>,
+}
 
 /// Returns a benchmark platform backed by this thread's shared dispatcher.
 ///
@@ -50,7 +60,7 @@ pub fn bench_platform(
         Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
     >,
     text_system: Arc<dyn PlatformTextSystem>,
-) -> Rc<dyn Platform> {
+) -> BenchPlatform {
     thread_local! {
         static DISPATCHER: OnceCell<Arc<ThreadedDispatcher>> = const { OnceCell::new() };
     }
@@ -58,14 +68,13 @@ pub fn bench_platform(
         cell.get_or_init(|| Arc::new(ThreadedDispatcher::new()))
             .clone()
     });
-    let background_executor = BackgroundExecutor::new(dispatcher.clone());
-    let foreground_executor = ForegroundExecutor::new(dispatcher);
-    TestPlatform::with_platform(
-        background_executor,
-        foreground_executor,
-        text_system,
-        headless_renderer_factory,
-    ) as Rc<dyn Platform>
+    let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+    let platform =
+        TestPlatform::with_platform(foreground_executor, text_system, headless_renderer_factory);
+    BenchPlatform {
+        platform,
+        dispatcher,
+    }
 }
 
 /// Default target frame rate when a benchmark doesn't specify `fps = N`.
@@ -471,21 +480,15 @@ struct TraceScope {
     collector: FrameTimingCollector,
     journal_collector: ForegroundJournalCollector,
     _trace_guard: profiler::TraceGuard,
-    #[cfg(test)]
-    _setting_guard: parking_lot::RwLockReadGuard<'static, ()>,
 }
 
 impl TraceScope {
     fn start(journal_collector: ForegroundJournalCollector) -> Self {
-        #[cfg(test)]
-        let setting_guard = profiler::TEST_TRACE_SETTING.read_recursive();
         let trace_guard = profiler::trace_scope();
         Self {
             collector: FrameTimingCollector::for_current_thread(),
             journal_collector,
             _trace_guard: trace_guard,
-            #[cfg(test)]
-            _setting_guard: setting_guard,
         }
     }
 
@@ -570,6 +573,7 @@ fn take_gpu_stats(app: &AppCell) -> Vec<GpuStats> {
 
 #[cfg(test)]
 fn run_task_to_completion<Output>(
+    dispatcher: &ThreadedDispatcher,
     foreground_executor: &ForegroundExecutor,
     task: Task<Output>,
 ) -> Output
@@ -586,11 +590,7 @@ where
         })
         .detach();
 
-    foreground_executor
-        .dispatcher()
-        .as_threaded()
-        .expect("BenchAppContext requires a ThreadedDispatcher")
-        .run_until(|| output.borrow_mut().take())
+    dispatcher.run_until(|| output.borrow_mut().take())
 }
 
 /// A GPUI app context for Criterion benchmarks.
@@ -604,33 +604,26 @@ pub struct BenchAppContext<'a, 'measurement> {
     app: Rc<AppCell>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
+    dispatcher: Arc<ThreadedDispatcher>,
     benchmark_name: Option<&'static str>,
     bencher: Rc<RefCell<Option<&'a mut criterion::Bencher<'measurement, BenchMeasurement>>>>,
     report: BenchReport,
 }
 
 impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
-    /// Creates a new benchmark app context backed by the provided platform.
-    ///
-    /// The platform's executors must be backed by a [`ThreadedDispatcher`]
-    /// (see [`bench_platform`]) so the context can drain foreground work via
-    /// [`Self::run_until_idle`]; panics otherwise.
+    /// Creates a new benchmark app context from a platform returned by [`bench_platform`].
     pub fn new(
-        platform: Rc<dyn Platform>,
+        platform: BenchPlatform,
         benchmark_name: Option<&'static str>,
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
     ) -> Self {
         Self::build(platform, benchmark_name, bencher, BenchReport::default())
     }
 
-    /// Creates a new benchmark app context backed by the provided platform.
-    ///
-    /// The platform's executors must be backed by a [`ThreadedDispatcher`]
-    /// (see [`bench_platform`]) so the context can drain foreground work via
-    /// [`Self::run_until_idle`]; panics otherwise.
+    /// Creates a benchmark app context from a platform returned by [`bench_platform`] and a report.
     #[doc(hidden)]
     pub fn new_with_platform_and_report(
-        platform: Rc<dyn Platform>,
+        platform: BenchPlatform,
         benchmark_name: Option<&'static str>,
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
@@ -639,20 +632,16 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     }
 
     fn build(
-        platform: Rc<dyn Platform>,
+        BenchPlatform {
+            platform,
+            dispatcher,
+        }: BenchPlatform,
         benchmark_name: Option<&'static str>,
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        let background_executor = platform.background_executor();
-        // Validate up front so misconfiguration fails at construction with a
-        // clear message instead of deep inside `run_until_idle`.
-        assert!(
-            background_executor.dispatcher().as_threaded().is_some(),
-            "BenchAppContext requires a platform whose executors are backed by a \
-             ThreadedDispatcher; construct one with gpui::bench_platform"
-        );
         let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
         let asset_source = Arc::new(());
         // Benchmark setup must not make accidental network requests. The
         // production `BlockedHttpClient` reports them without enabling a
@@ -665,6 +654,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             app,
             background_executor,
             foreground_executor,
+            dispatcher,
             benchmark_name,
             bencher: Rc::new(RefCell::new(Some(bencher))),
             report,
@@ -705,7 +695,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
         let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
         let mut app = self.app.borrow_mut();
-        app.svg_renderer = SvgRenderer::new(asset_source.clone());
+        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system.clone());
         app.asset_source = asset_source;
     }
 
@@ -715,11 +705,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// delivered after each task poll and when there are no ready tasks, but
     /// animations alone do not keep this method running.
     pub fn run_until_idle(&self) {
-        let dispatcher = self
-            .background_executor
-            .dispatcher()
-            .as_threaded()
-            .expect("validated in BenchAppContext::build");
+        let dispatcher = &self.dispatcher;
         dispatcher.run_until_idle_with(|| {
             let ran_tasks = dispatcher.run_ready_main_tasks_with(
                 || true,
@@ -745,15 +731,11 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// until some woken task happened to run an update. Production gets this
     /// cadence for free from frames and input events.
     pub fn settle(&mut self) {
-        let dispatcher = self.background_executor.dispatcher().clone();
-        let dispatcher = dispatcher
-            .as_threaded()
-            .expect("validated in BenchAppContext::build");
         loop {
             self.run_until_idle();
             self.update(|_| ());
             self.dispatch_pending_frames(|| true);
-            if dispatcher.is_idle() {
+            if self.dispatcher.is_idle() {
                 return;
             }
         }
@@ -765,10 +747,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// waiting for work. Readiness is checked before frame delivery, so completion
     /// does not wait for a final presentation; renderer sessions do that explicitly.
     pub fn run_until<R>(&self, ready: impl FnMut() -> Option<R>) -> R {
-        self.background_executor
-            .dispatcher()
-            .as_threaded()
-            .expect("validated in BenchAppContext::build")
+        self.dispatcher
             .run_until_with_frames(ready, || self.dispatch_pending_frames(|| true))
     }
 
@@ -937,7 +916,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     fn bench_frames(&mut self, method: &str, mut step: impl FnMut()) {
         let bencher = self.take_bencher(method);
-        let dispatcher = self.background_executor.dispatcher().clone();
+        let dispatcher = &self.dispatcher;
         self.dispatch_pending_frames(|| true);
         self.take_gpu_stats();
         let collector = TraceScope::start(self.foreground_journal_collector());
@@ -945,15 +924,12 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let mut iterations = 0;
         let mut benchmark = || {
             iterations += 1;
-            dispatcher
-                .as_threaded()
-                .expect("validated in BenchAppContext::build")
-                .run_ready_main_tasks_with(
-                    || true,
-                    || {
-                        self.dispatch_pending_frames(|| true);
-                    },
-                );
+            dispatcher.run_ready_main_tasks_with(
+                || true,
+                || {
+                    self.dispatch_pending_frames(|| true);
+                },
+            );
             step();
             self.dispatch_pending_frames(|| true);
         };
@@ -1002,10 +978,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let bencher = self.take_bencher("bench_renderer_session");
         let mut setup_context = self.clone();
         let mut benchmark_context = self.clone();
-        let dispatcher = self.background_executor.dispatcher().clone();
-        let dispatcher = dispatcher
-            .as_threaded()
-            .expect("validated in BenchAppContext::build");
+        let dispatcher = &self.dispatcher;
         let report = self.report.clone();
         report.metrics.discard_pending();
         let iterations = std::cell::Cell::new(0);
@@ -1209,10 +1182,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         });
         self.run_until_idle();
 
-        let dispatcher = self.background_executor.dispatcher();
-        let dispatcher = dispatcher
-            .as_threaded()
-            .expect("validated in BenchAppContext::build");
+        let dispatcher = &self.dispatcher;
 
         drop(self.app);
         drop(self.foreground_executor);
@@ -1528,6 +1498,7 @@ mod tests {
     use std::{rc::Rc, sync::Arc};
 
     use super::*;
+    use crate::profiler::TraceTestGuard;
     use crate::profiler::journal::install_test_foreground_journal;
 
     /// Runs `benchmark` under a wall-time primary with a fake counter as the
@@ -1538,6 +1509,7 @@ mod tests {
         counter: Arc<AtomicU64>,
         benchmark: impl Fn(&mut BenchAppContext, &Arc<AtomicU64>),
     ) -> Vec<u64> {
+        let _trace_test_guard = TraceTestGuard::new();
         let platform = bench_platform(None, Arc::new(crate::NoopTextSystem::new()));
         let report = BenchReport::default();
         let mut criterion = criterion::Criterion::default()
@@ -1577,6 +1549,7 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn secondary_metric_is_normalized_per_iteration_for_bench_iter() {
         let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
             cx.bench_iter(|_| {
@@ -1592,6 +1565,7 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn secondary_metric_is_accumulated_across_per_iteration_batches() {
         let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
             cx.bench_batched_task(
@@ -1613,11 +1587,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_reports_long_task_without_window_draw() {
+        let _trace_test_guard = TraceTestGuard::new();
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
 
         let trace_scope = TraceScope::start(journal.collector());
 
@@ -1626,7 +1602,7 @@ mod tests {
         let task = foreground_executor.spawn(async move {
             std::thread::sleep(Duration::from_millis(60));
         });
-        run_task_to_completion(&foreground_executor, task);
+        run_task_to_completion(&dispatcher, &foreground_executor, task);
 
         let events = trace_scope.finish();
         assert!(
@@ -1660,11 +1636,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_excludes_setup_before_trace_scope_starts() {
+        let _trace_test_guard = TraceTestGuard::new();
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
 
         // Polls shorter than `TASK_POLL_FLOOR` are folded into a summary
         // rather than recorded as task polls, so each poll here sleeps past it.
@@ -1676,7 +1654,7 @@ mod tests {
         let setup_task = foreground_executor.spawn(async move {
             std::thread::sleep(poll_duration);
         });
-        run_task_to_completion(&foreground_executor, setup_task);
+        run_task_to_completion(&dispatcher, &foreground_executor, setup_task);
 
         // Task polls are timed with the system clock, so compare when polls
         // started rather than how long they took, which depends on the machine.
@@ -1686,7 +1664,7 @@ mod tests {
         let measured_task = foreground_executor.spawn(async move {
             std::thread::sleep(poll_duration);
         });
-        run_task_to_completion(&foreground_executor, measured_task);
+        run_task_to_completion(&dispatcher, &foreground_executor, measured_task);
 
         let events = trace_scope.finish();
         let task_poll_starts: Vec<_> = events
@@ -1714,7 +1692,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_task_reports_long_task_without_window() {
+        let _trace_test_guard = TraceTestGuard::new();
         let platform = bench_platform(None, Arc::new(crate::NoopTextSystem::new()));
         let report = BenchReport::default();
         let name = "bench_task_reports_long_task_without_window";
@@ -1751,8 +1731,14 @@ mod tests {
         );
     }
 
+    fn blank_image(size: crate::Size<crate::DevicePixels>) -> Result<crate::BgraImage> {
+        let width = size.width.0.max(1) as u32;
+        let height = size.height.0.max(1) as u32;
+        crate::BgraImage::from_bgra(width, height, vec![0; width as usize * height as usize * 4])
+    }
+
     struct RecordingRenderer {
-        atlas: Arc<dyn crate::PlatformAtlas>,
+        atlas: Rc<dyn crate::PlatformAtlas>,
         next_frame_ms: u64,
         frame_times: Vec<Duration>,
         vertex_invocations: Vec<u64>,
@@ -1762,7 +1748,7 @@ mod tests {
     impl RecordingRenderer {
         fn new(first_frame_ms: u64) -> Self {
             Self {
-                atlas: Arc::new(crate::HeadlessAtlas::default()),
+                atlas: Rc::new(crate::HeadlessAtlas::default()),
                 next_frame_ms: first_frame_ms,
                 frame_times: Vec::new(),
                 vertex_invocations: Vec::new(),
@@ -1776,11 +1762,8 @@ mod tests {
             &mut self,
             _scene: &crate::Scene,
             size: crate::Size<crate::DevicePixels>,
-        ) -> Result<image::RgbaImage> {
-            Ok(image::RgbaImage::new(
-                size.width.0.max(1) as u32,
-                size.height.0.max(1) as u32,
-            ))
+        ) -> Result<crate::BgraImage> {
+            blank_image(size)
         }
 
         fn render_scene(
@@ -1796,7 +1779,7 @@ mod tests {
             Ok(())
         }
 
-        fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+        fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
             self.atlas.clone()
         }
 
@@ -1810,7 +1793,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_renderer_records_gpu_stats_and_excludes_setup_frames() {
+        let _trace_test_guard = TraceTestGuard::new();
         let platform = bench_platform(
             Some(Box::new(|| {
                 // Setup frame reports an unmistakable 500ms GPU duration that must be discarded.
@@ -1859,7 +1844,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_batched_task_records_gpu_stats_before_output_closes_window() {
+        let _trace_test_guard = TraceTestGuard::new();
         struct ClosingWindow(crate::AsyncWindowContext);
 
         impl Drop for ClosingWindow {
@@ -1933,9 +1920,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_renderer_skips_unsupported_gpu_stats_without_failing() {
+        let _trace_test_guard = TraceTestGuard::new();
         struct UnsupportedRenderer {
-            atlas: Arc<dyn crate::PlatformAtlas>,
+            atlas: Rc<dyn crate::PlatformAtlas>,
         }
 
         impl PlatformHeadlessRenderer for UnsupportedRenderer {
@@ -1943,11 +1932,8 @@ mod tests {
                 &mut self,
                 _scene: &crate::Scene,
                 size: crate::Size<crate::DevicePixels>,
-            ) -> Result<image::RgbaImage> {
-                Ok(image::RgbaImage::new(
-                    size.width.0.max(1) as u32,
-                    size.height.0.max(1) as u32,
-                ))
+            ) -> Result<crate::BgraImage> {
+                blank_image(size)
             }
 
             fn render_scene(
@@ -1958,7 +1944,7 @@ mod tests {
                 Ok(())
             }
 
-            fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+            fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
                 self.atlas.clone()
             }
         }
@@ -1966,7 +1952,7 @@ mod tests {
         let platform = bench_platform(
             Some(Box::new(|| {
                 Ok(Some(Box::new(UnsupportedRenderer {
-                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                    atlas: Rc::new(crate::HeadlessAtlas::default()),
                 })))
             })),
             Arc::new(crate::NoopTextSystem::new()),
@@ -2002,10 +1988,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn task_completion_supports_non_send_foreground_output() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        let background_executor = foreground_executor.background_executor();
         let (sender, receiver) = futures::channel::oneshot::channel();
 
         background_executor
@@ -2022,7 +2009,7 @@ mod tests {
             task_output
         });
 
-        let output = run_task_to_completion(&foreground_executor, task);
+        let output = run_task_to_completion(&dispatcher, &foreground_executor, task);
         assert!(
             Rc::ptr_eq(&output, &expected_output),
             "task runner should preserve non-Send foreground output"

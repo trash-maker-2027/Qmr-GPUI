@@ -76,6 +76,7 @@ impl<T> PriorityQueueState<T> {
 
     fn push(queues: &mut PriorityQueues<T>, priority: Priority, item: T) {
         match priority {
+            #[allow(deprecated)]
             Priority::RealtimeAudio => unreachable!(
                 "Realtime audio priority runs on a dedicated thread and is never queued"
             ),
@@ -138,6 +139,12 @@ impl<T> PriorityQueueState<T> {
             Ok(Some(queues))
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Wait {
+    Blocking,
+    NonBlocking,
 }
 
 #[doc(hidden)]
@@ -302,7 +309,7 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// If the sender was dropped
     pub fn try_pop(&mut self) -> Result<Option<T>, RecvError> {
-        self.pop_inner(false)
+        self.pop_inner(Wait::NonBlocking)
     }
 
     /// Pops an item if available, spinning until the queue lock is acquired.
@@ -360,7 +367,7 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// If the sender was dropped
     pub fn pop(&mut self) -> Result<T, RecvError> {
-        self.pop_inner(true).map(|e| e.unwrap())
+        self.pop_inner(Wait::Blocking).map(|e| e.unwrap())
     }
 
     /// Returns an iterator over the elements of the queue
@@ -381,16 +388,17 @@ impl<T> PriorityQueueReceiver<T> {
     #[inline(always)]
     // algorithm is the loaded die from biased coin from
     // https://www.keithschwarz.com/darts-dice-coins/
-    fn pop_inner(&mut self, block: bool) -> Result<Option<T>, RecvError> {
+    fn pop_inner(&mut self, wait: Wait) -> Result<Option<T>, RecvError> {
         use Priority as P;
 
-        let mut queues = if !block {
-            let Some(queues) = self.state.try_recv()? else {
-                return Ok(None);
-            };
-            queues
-        } else {
-            self.state.recv()?
+        let mut queues = match wait {
+            Wait::NonBlocking => {
+                let Some(queues) = self.state.try_recv()? else {
+                    return Ok(None);
+                };
+                queues
+            }
+            Wait::Blocking => self.state.recv()?,
         };
 
         let high = P::High.weight() * !queues.high_priority.is_empty() as u32;
