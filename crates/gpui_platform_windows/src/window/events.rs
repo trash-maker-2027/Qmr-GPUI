@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 use gpui_util::ResultExt;
 use windows::{
@@ -142,13 +142,16 @@ impl WindowsWindowInner {
                 self.handle_ime_position(handle)
             }
             WM_IME_ENDCOMPOSITION => {
-                self.state.ime_composing.set(false);
+                self.end_ime_composition();
                 None
             }
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
-            WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+            WM_INPUTLANGCHANGE => {
+                self.end_ime_composition();
+                self.handle_input_language_changed()
+            }
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
@@ -503,9 +506,7 @@ impl WindowsWindowInner {
             return None;
         }
         let input = self.parse_char_message(wparam)?;
-        self.with_input_handler(|input_handler| {
-            input_handler.replace_text_in_range(None, &input);
-        });
+        self.replace_input_text(&input);
         Some(0)
     }
 
@@ -801,6 +802,34 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn end_ime_composition(self: &Rc<Self>) {
+        self.state.ime_composing.set(false);
+        let Some(focus_id) = self.state.ime_preedit_focus.take() else {
+            return;
+        };
+
+        // Win+Space can end composition without a result or an empty preedit.
+        // Defer the edit because Win32 can re-enter us during a GPUI update.
+        let this = Rc::downgrade(self);
+        let cleanup = self.resources.executor.spawn(async move {
+            let Some(this) = this.upgrade() else { return };
+            if !this.is_registered() {
+                return;
+            }
+            this.with_input_handler(|handler| {
+                if handler.focus_id() == Some(focus_id)
+                    && let Some(marked) = handler.marked_text_range()
+                {
+                    // Unmarking alone would keep the preedit in inline editors. End the
+                    // edit by removing only the outstanding composition, not the selection.
+                    handler.replace_text_in_range(Some(marked), "");
+                }
+            });
+        });
+        // A late result or another preedit on this HWND invalidates the queued edit.
+        self.state.pending_ime_cleanup.set(Some(cleanup));
+    }
+
     pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
         let Some(ctx) = ImeContext::get(handle) else {
             return;
@@ -870,17 +899,12 @@ impl WindowsWindowInner {
         if lparam == 0 {
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string.
-            self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
-            })?;
+            self.replace_input_text("")?;
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
-                self.with_input_handler(|input_handler| {
-                    input_handler
-                        .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
-                })?;
+                self.replace_input_text(&String::from_utf16_lossy(&comp_result))?;
             }
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
@@ -894,13 +918,7 @@ impl WindowsWindowInner {
                         };
                         pos..pos
                     });
-                self.with_input_handler(|input_handler| {
-                    input_handler.replace_and_mark_text_in_range(
-                        None,
-                        &String::from_utf16_lossy(&comp_string),
-                        caret_pos,
-                    );
-                })?;
+                self.update_ime_preedit(&String::from_utf16_lossy(&comp_string), caret_pos)?;
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
                 return Some(0);
@@ -909,6 +927,26 @@ impl WindowsWindowInner {
             // currently, we don't care other stuff
             None
         }
+    }
+
+    fn replace_input_text(&self, text: &str) -> Option<()> {
+        self.with_input_handler(|handler| {
+            self.state.pending_ime_cleanup.set(None);
+            self.state.ime_preedit_focus.set(None);
+            handler.replace_text_in_range(None, text);
+        })
+    }
+
+    pub(super) fn update_ime_preedit(&self, text: &str, caret: Option<Range<usize>>) -> Option<()> {
+        self.with_input_handler(|handler| {
+            self.state.pending_ime_cleanup.set(None);
+            // Windows can continue the same composition in another field in this
+            // HWND without sending a second WM_IME_STARTCOMPOSITION.
+            self.state
+                .ime_preedit_focus
+                .set(handler.focus_id().filter(|_| !text.is_empty()));
+            handler.replace_and_mark_text_in_range(None, text, caret);
+        })
     }
 
     fn handle_calc_client_size(

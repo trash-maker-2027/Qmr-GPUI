@@ -171,6 +171,9 @@ struct WindowsWindowState {
     input_handler: Cell<Option<PlatformInputHandler>>,
     ime_enabled: Cell<bool>,
     ime_composing: Cell<bool>,
+    // Keyboard routing resets on deactivation, which can precede the IME's end message.
+    ime_preedit_focus: Cell<Option<FocusId>>,
+    pending_ime_cleanup: Cell<Option<Task<()>>>,
     pending_ime_text: Cell<bool>,
     alt_numpad: Cell<bool>,
     pending_surrogate: Cell<Option<u16>>,
@@ -275,6 +278,8 @@ impl WindowsWindowState {
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             ime_composing: Cell::new(false),
+            ime_preedit_focus: Cell::new(None),
+            pending_ime_cleanup: Cell::new(None),
             pending_ime_text: Cell::new(false),
             alt_numpad: Cell::new(false),
             pending_surrogate: Cell::new(pending_surrogate),
