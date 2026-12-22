@@ -139,16 +139,23 @@ impl WindowsWindowInner {
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => {
                 self.state.ime_composing.set(true);
+                self.state.ime_focus.set(
+                    self.with_input_handler(|handler| handler.focus_id())
+                        .flatten(),
+                );
                 self.handle_ime_position(handle)
             }
             WM_IME_ENDCOMPOSITION => {
-                self.state.ime_composing.set(false);
+                self.end_ime_composition();
                 None
             }
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_SETCURSOR => self.handle_set_cursor(lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
-            WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+            WM_INPUTLANGCHANGE => {
+                self.end_ime_composition();
+                self.handle_input_language_changed()
+            }
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
@@ -799,6 +806,35 @@ impl WindowsWindowInner {
             self.update_ime_position(handle, caret_position);
         }
         Some(0)
+    }
+
+    fn end_ime_composition(self: &Rc<Self>) {
+        self.state.ime_composing.set(false);
+        let Some(focus_id) = self.state.ime_focus.take() else {
+            return;
+        };
+
+        // Win+Space can end composition without a result or an empty preedit.
+        // Defer the edit because Win32 can re-enter us during a GPUI update.
+        let this = Rc::downgrade(self);
+        self.resources
+            .executor
+            .spawn(async move {
+                let Some(this) = this.upgrade() else { return };
+                if !this.is_registered() || this.state.ime_composing.get() {
+                    return;
+                }
+                this.with_input_handler(|handler| {
+                    if handler.focus_id() == Some(focus_id)
+                        && let Some(marked) = handler.marked_text_range()
+                    {
+                        // Unmarking alone would keep the preedit in inline editors. End the
+                        // edit by removing only the outstanding composition, not the selection.
+                        handler.replace_text_in_range(Some(marked), "");
+                    }
+                });
+            })
+            .detach();
     }
 
     pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {

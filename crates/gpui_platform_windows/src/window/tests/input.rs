@@ -1,10 +1,11 @@
 use super::{inspect_window_on, with_custom_title_bar};
 use crate::WindowsPlatform;
+use crate::window::WindowsWindowInner;
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
-    App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
-    PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    App, AsyncWindowContext, Bounds, DispatchEventResult, FocusHandle, InputHandler, MouseButton,
+    Pixels, PlatformInput, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
+    canvas, div, point, prelude::*, px,
 };
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use windows::Win32::{
@@ -137,55 +138,167 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 
 #[test]
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
+    with_ime_window(async |cx, window| {
+        let (field, mut replacements) = ImeField::install(cx)?;
+        start_preedit(window, "e");
+        // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
+        unsafe {
+            SendMessageW(
+                window.hwnd,
+                WM_IME_CHAR,
+                Some(WPARAM('é' as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        // DefWindowProcW can post WM_CHAR rather than dispatching it inline.
+        let timeout = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(10));
+        let replacement = futures::select! {
+            replacement = replacements.next().fuse() => replacement,
+            _ = timeout.fuse() => None,
+        };
+        anyhow::ensure!(replacement == Some((None, "é".into())));
+        // SAFETY: The same HWND receives both notifications after the commit.
+        unsafe {
+            SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None);
+            SendMessageW(window.hwnd, WM_INPUTLANGCHANGE, None, None);
+        }
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(field.marked.borrow().is_empty());
+        anyhow::ensure!(replacements.try_recv().is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn ime_end_without_a_result_clears_the_preedit() -> anyhow::Result<()> {
+    check_ime_cancellation(WM_IME_ENDCOMPOSITION)
+}
+
+#[test]
+fn ime_language_switch_clears_the_preedit_without_an_end_message() -> anyhow::Result<()> {
+    check_ime_cancellation(WM_INPUTLANGCHANGE)
+}
+
+fn check_ime_cancellation(message: u32) -> anyhow::Result<()> {
+    with_ime_window(async move |cx, window| {
+        let (field, mut replacements) = ImeField::install(cx)?;
+        start_preedit(window, "dsa");
+        anyhow::ensure!(*field.marked.borrow() == "dsa");
+
+        // Windows can send the notification while GPUI is updating the window.
+        cx.update(|_, _| {
+            // SAFETY: The test owns this live HWND. Neither message passes pointers.
+            unsafe { SendMessageW(window.hwnd, message, None, None) };
+        })?;
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(replacements.try_recv()? == (Some(0..3), String::new()));
+        anyhow::ensure!(field.marked.borrow().is_empty());
+        anyhow::ensure!(!window.state.ime_composing.get());
+        anyhow::ensure!(replacements.try_recv().is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn ime_end_preserves_a_new_composition_and_other_fields() -> anyhow::Result<()> {
+    with_ime_window(async |cx, window| {
+        let (field, _replacements) = ImeField::install(cx)?;
+        start_preedit(window, "dsa");
+        // SAFETY: The test owns this live HWND. No pointers are passed.
+        unsafe { SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None) };
+        start_preedit(window, "ni");
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(*field.marked.borrow() == "ni");
+
+        // SAFETY: The test owns this live HWND. No pointers are passed.
+        unsafe { SendMessageW(window.hwnd, WM_INPUTLANGCHANGE, None, None) };
+        let (other, _replacements) = ImeField::install(cx)?;
+        other.marked.replace("hao".into());
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(*other.marked.borrow() == "hao");
+        Ok(())
+    })
+}
+
+fn with_ime_window(
+    test: impl AsyncFnOnce(&mut AsyncWindowContext, &WindowsWindowInner) -> anyhow::Result<()> + 'static,
+) -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
-    let text = inspect_window_on(
+    inspect_window_on(
         platform.clone(),
         WindowBounds::Windowed,
         None,
         async move |cx, hwnd, _| {
-            let inner = platform.window_for_test(hwnd).unwrap();
-            let (send, mut commits) = mpsc::unbounded();
-            inner
-                .state
-                .input_handler
-                .set(Some(PlatformInputHandler::new(
-                    cx.clone(),
-                    Box::new(Commit(send)),
-                )));
-            // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    WM_IME_CHAR,
-                    Some(WPARAM('é' as usize)),
-                    Some(LPARAM(1)),
-                );
-            }
-            // DefWindowProcW can post WM_CHAR rather than dispatching it inline.
-            let timeout = cx
-                .background_executor()
-                .timer(std::time::Duration::from_secs(10));
-            futures::select! {
-                text = commits.next().fuse() => text,
-                _ = timeout.fuse() => None,
-            }
+            let window = platform.window_for_test(hwnd).expect("test window");
+            test(cx, &window).await
         },
-    )?;
-    assert_eq!(text.as_deref(), Some("é"));
-    Ok(())
+    )?
 }
 
-struct Commit(mpsc::UnboundedSender<String>);
+fn start_preedit(inner: &WindowsWindowInner, text: &str) {
+    // SAFETY: The test owns this live HWND. No pointers are passed.
+    unsafe { SendMessageW(inner.hwnd, WM_IME_STARTCOMPOSITION, None, None) };
+    // Supply the preedit without requiring a particular IME on the test machine.
+    let mut handler = inner.state.input_handler.take().expect("focused input");
+    handler.replace_and_mark_text_in_range(None, text, None);
+    inner.state.input_handler.set(Some(handler));
+}
 
-impl InputHandler for Commit {
+type TextReplacement = (Option<Range<usize>>, String);
+
+#[derive(Clone)]
+struct ImeField {
+    focus: FocusHandle,
+    replacements: mpsc::UnboundedSender<TextReplacement>,
+    marked: Rc<RefCell<String>>,
+}
+
+impl ImeField {
+    fn install(
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<TextReplacement>)> {
+        let (replacements, received) = mpsc::unbounded();
+        cx.update(|window, cx| {
+            let field = Self {
+                focus: cx.focus_handle(),
+                replacements,
+                marked: Rc::default(),
+            };
+            field.focus.focus(window, cx);
+            window.replace_root(cx, |_, _| field.clone());
+            window.draw(cx).clear(cx);
+            (field, received)
+        })
+    }
+}
+
+impl Render for ImeField {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let field = self.clone();
+        div().size_full().track_focus(&self.focus).child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| window.handle_input(&field.focus, field.clone(), cx),
+            )
+            .size_full(),
+        )
+    }
+}
+
+impl InputHandler for ImeField {
     fn replace_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         text: &str,
         _: &mut Window,
         _: &mut App,
     ) {
-        let _ = self.0.unbounded_send(text.into());
+        self.marked.borrow_mut().clear();
+        self.replacements
+            .unbounded_send((range, text.into()))
+            .expect("test receiver");
     }
     fn selected_text_range(
         &mut self,
@@ -196,7 +309,8 @@ impl InputHandler for Commit {
         None
     }
     fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        None
+        let marked = self.marked.borrow();
+        (!marked.is_empty()).then(|| 0..marked.encode_utf16().count())
     }
     fn text_for_range(
         &mut self,
@@ -210,13 +324,16 @@ impl InputHandler for Commit {
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
-        _: &str,
+        text: &str,
         _: Option<Range<usize>>,
         _: &mut Window,
         _: &mut App,
     ) {
+        self.marked.replace(text.into());
     }
-    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+        self.marked.borrow_mut().clear();
+    }
     fn bounds_for_range(
         &mut self,
         _: Range<usize>,
