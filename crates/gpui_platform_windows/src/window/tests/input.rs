@@ -159,7 +159,7 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
         };
         anyhow::ensure!(replacement == Some((None, "é".into())));
         start_preedit(window, "ni");
-        // SAFETY: The same live HWND receives a UTF-16 unit and two notifications.
+        // SAFETY: The same live HWND receives a UTF-16 unit.
         unsafe {
             SendMessageW(
                 window.hwnd,
@@ -167,12 +167,18 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
                 Some(WPARAM('你' as usize)),
                 Some(LPARAM(1)),
             );
+        }
+        anyhow::ensure!(field.marked.borrow().is_empty());
+        // A completed composition no longer owns any subsequent marks in this field.
+        field.marked.replace("hao".into());
+        // SAFETY: Both notifications target the live test HWND and carry no pointers.
+        unsafe {
             SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None);
             SendMessageW(window.hwnd, WM_INPUTLANGCHANGE, None, None);
         }
         cx.foreground_executor().spawn(async {}).await;
         anyhow::ensure!(replacements.try_recv()? == (None, "你".into()));
-        anyhow::ensure!(field.marked.borrow().is_empty());
+        anyhow::ensure!(*field.marked.borrow() == "hao");
         anyhow::ensure!(replacements.try_recv().is_err());
         Ok(())
     })
@@ -243,6 +249,48 @@ fn ime_restart_survives_window_deactivation_until_its_own_end() -> anyhow::Resul
 }
 
 #[test]
+fn ime_start_without_preedit_leaves_existing_marked_text_untouched() -> anyhow::Result<()> {
+    with_ime_window(async |cx, window| {
+        let (field, mut replacements) = ImeField::install(cx)?;
+        field.marked.replace("hao".into());
+        // SAFETY: Both messages target the live test HWND and carry no pointers.
+        unsafe {
+            SendMessageW(window.hwnd, WM_IME_STARTCOMPOSITION, None, None);
+            SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None);
+        }
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(*field.marked.borrow() == "hao");
+        anyhow::ensure!(replacements.try_recv().is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn ime_cancellation_follows_preedit_updates_to_another_field() -> anyhow::Result<()> {
+    with_ime_window(async |cx, window| {
+        let (_first, mut first_replacements) = ImeField::install(cx)?;
+        start_preedit(window, "dsa");
+        let (second, mut replacements) = ImeField::install(cx)?;
+        // The same HWND can receive another GCS_COMPSTR without a second START.
+        window
+            .update_ime_preedit("dsan", None)
+            .expect("focused input");
+        anyhow::ensure!(*second.marked.borrow() == "dsan");
+        // SAFETY: The test owns the live HWND. Neither message passes pointers.
+        unsafe {
+            SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None);
+            SendMessageW(window.hwnd, WM_INPUTLANGCHANGE, None, None);
+        }
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(second.marked.borrow().is_empty());
+        anyhow::ensure!(replacements.try_recv()? == (Some(0..4), String::new()));
+        anyhow::ensure!(replacements.try_recv().is_err());
+        anyhow::ensure!(first_replacements.try_recv().is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn ime_end_preserves_a_new_composition_and_other_fields() -> anyhow::Result<()> {
     with_ime_window(async |cx, window| {
         let (field, _replacements) = ImeField::install(cx)?;
@@ -282,9 +330,7 @@ fn start_preedit(inner: &WindowsWindowInner, text: &str) {
     // SAFETY: The test owns this live HWND. No pointers are passed.
     unsafe { SendMessageW(inner.hwnd, WM_IME_STARTCOMPOSITION, None, None) };
     // Supply the preedit without requiring a particular IME on the test machine.
-    let mut handler = inner.state.input_handler.take().expect("focused input");
-    handler.replace_and_mark_text_in_range(None, text, None);
-    inner.state.input_handler.set(Some(handler));
+    inner.update_ime_preedit(text, None).expect("focused input");
 }
 
 type TextReplacement = (Option<Range<usize>>, String);
