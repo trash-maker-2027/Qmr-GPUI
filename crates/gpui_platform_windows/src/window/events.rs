@@ -811,24 +811,23 @@ impl WindowsWindowInner {
         // Win+Space can end composition without a result or an empty preedit.
         // Defer the edit because Win32 can re-enter us during a GPUI update.
         let this = Rc::downgrade(self);
-        self.resources
-            .executor
-            .spawn(async move {
-                let Some(this) = this.upgrade() else { return };
-                if !this.is_registered() || this.state.ime_preedit_focus.get().is_some() {
-                    return;
+        let cleanup = self.resources.executor.spawn(async move {
+            let Some(this) = this.upgrade() else { return };
+            if !this.is_registered() {
+                return;
+            }
+            this.with_input_handler(|handler| {
+                if handler.focus_id() == Some(focus_id)
+                    && let Some(marked) = handler.marked_text_range()
+                {
+                    // Unmarking alone would keep the preedit in inline editors. End the
+                    // edit by removing only the outstanding composition, not the selection.
+                    handler.replace_text_in_range(Some(marked), "");
                 }
-                this.with_input_handler(|handler| {
-                    if handler.focus_id() == Some(focus_id)
-                        && let Some(marked) = handler.marked_text_range()
-                    {
-                        // Unmarking alone would keep the preedit in inline editors. End the
-                        // edit by removing only the outstanding composition, not the selection.
-                        handler.replace_text_in_range(Some(marked), "");
-                    }
-                });
-            })
-            .detach();
+            });
+        });
+        // A late result or another preedit on this HWND invalidates the queued edit.
+        self.state.pending_ime_cleanup.set(Some(cleanup));
     }
 
     pub(super) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
@@ -932,6 +931,7 @@ impl WindowsWindowInner {
 
     fn replace_input_text(&self, text: &str) -> Option<()> {
         self.with_input_handler(|handler| {
+            self.state.pending_ime_cleanup.set(None);
             self.state.ime_preedit_focus.set(None);
             handler.replace_text_in_range(None, text);
         })
@@ -939,6 +939,7 @@ impl WindowsWindowInner {
 
     pub(super) fn update_ime_preedit(&self, text: &str, caret: Option<Range<usize>>) -> Option<()> {
         self.with_input_handler(|handler| {
+            self.state.pending_ime_cleanup.set(None);
             // Windows can continue the same composition in another field in this
             // HWND without sending a second WM_IME_STARTCOMPOSITION.
             self.state

@@ -139,7 +139,7 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 #[test]
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     with_ime_window(async |cx, window| {
-        let (field, mut replacements) = ImeField::install(cx)?;
+        let (_field, mut replacements) = ImeField::install(cx)?;
         // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
         unsafe {
             SendMessageW(
@@ -158,28 +158,45 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
             _ = timeout.fuse() => None,
         };
         anyhow::ensure!(replacement == Some((None, "é".into())));
-        start_preedit(window, "ni");
-        // SAFETY: The same live HWND receives a UTF-16 unit.
-        unsafe {
-            SendMessageW(
-                window.hwnd,
-                WM_CHAR,
-                Some(WPARAM('你' as usize)),
-                Some(LPARAM(1)),
-            );
+        Ok(())
+    })
+}
+
+#[test]
+fn ime_commit_invalidates_queued_cleanup() -> anyhow::Result<()> {
+    with_ime_window(async |cx, window| {
+        let (field, mut replacements) = ImeField::install(cx)?;
+        // The queued cleanup belongs to the previous composition in the first
+        // iteration, and to the current composition in the second.
+        start_preedit(window, "dsa");
+        end_preedit(window);
+        for end_before_commit in [false, true] {
+            start_preedit(window, "ni");
+            if end_before_commit {
+                end_preedit(window);
+            }
+            // SAFETY: The live test HWND receives a UTF-16 unit.
+            unsafe {
+                SendMessageW(
+                    window.hwnd,
+                    WM_CHAR,
+                    Some(WPARAM('你' as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+            anyhow::ensure!(field.marked.borrow().is_empty());
+            // A completed composition no longer owns subsequent marks in this field.
+            field.marked.replace("hao".into());
+            if !end_before_commit {
+                end_preedit(window);
+            }
+            // SAFETY: This layout notification carries no pointers on the live test HWND.
+            unsafe { SendMessageW(window.hwnd, WM_INPUTLANGCHANGE, None, None) };
+            cx.foreground_executor().spawn(async {}).await;
+            anyhow::ensure!(replacements.try_recv()? == (None, "你".into()));
+            anyhow::ensure!(*field.marked.borrow() == "hao");
+            anyhow::ensure!(replacements.try_recv().is_err());
         }
-        anyhow::ensure!(field.marked.borrow().is_empty());
-        // A completed composition no longer owns any subsequent marks in this field.
-        field.marked.replace("hao".into());
-        // SAFETY: Both notifications target the live test HWND and carry no pointers.
-        unsafe {
-            SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None);
-            SendMessageW(window.hwnd, WM_INPUTLANGCHANGE, None, None);
-        }
-        cx.foreground_executor().spawn(async {}).await;
-        anyhow::ensure!(replacements.try_recv()? == (None, "你".into()));
-        anyhow::ensure!(*field.marked.borrow() == "hao");
-        anyhow::ensure!(replacements.try_recv().is_err());
         Ok(())
     })
 }
@@ -219,8 +236,7 @@ fn ime_restart_survives_window_deactivation_until_its_own_end() -> anyhow::Resul
     with_ime_window(async |cx, window| {
         let (field, mut replacements) = ImeField::install(cx)?;
         start_preedit(window, "dsa");
-        // SAFETY: The test owns this live HWND. No pointers are passed.
-        unsafe { SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None) };
+        end_preedit(window);
         start_preedit(window, "ni");
         // SAFETY: A zero low word denotes WA_INACTIVE on this live test HWND.
         unsafe { SendMessageW(window.hwnd, WM_ACTIVATE, None, None) };
@@ -239,8 +255,7 @@ fn ime_restart_survives_window_deactivation_until_its_own_end() -> anyhow::Resul
         };
         cx.foreground_executor().spawn(async {}).await;
         anyhow::ensure!(*field.marked.borrow() == "ni");
-        // SAFETY: This ends only the second composition on the same live HWND.
-        unsafe { SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None) };
+        end_preedit(window);
         cx.foreground_executor().spawn(async {}).await;
         anyhow::ensure!(replacements.try_recv()? == (Some(0..2), String::new()));
         anyhow::ensure!(field.marked.borrow().is_empty());
@@ -295,8 +310,7 @@ fn ime_end_preserves_a_new_composition_and_other_fields() -> anyhow::Result<()> 
     with_ime_window(async |cx, window| {
         let (field, _replacements) = ImeField::install(cx)?;
         start_preedit(window, "dsa");
-        // SAFETY: The test owns this live HWND. No pointers are passed.
-        unsafe { SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None) };
+        end_preedit(window);
         start_preedit(window, "ni");
         cx.foreground_executor().spawn(async {}).await;
         anyhow::ensure!(*field.marked.borrow() == "ni");
@@ -331,6 +345,11 @@ fn start_preedit(inner: &WindowsWindowInner, text: &str) {
     unsafe { SendMessageW(inner.hwnd, WM_IME_STARTCOMPOSITION, None, None) };
     // Supply the preedit without requiring a particular IME on the test machine.
     inner.update_ime_preedit(text, None).expect("focused input");
+}
+
+fn end_preedit(inner: &WindowsWindowInner) {
+    // SAFETY: The test owns this live HWND. No pointers are passed.
+    unsafe { SendMessageW(inner.hwnd, WM_IME_ENDCOMPOSITION, None, None) };
 }
 
 type TextReplacement = (Option<Range<usize>>, String);
