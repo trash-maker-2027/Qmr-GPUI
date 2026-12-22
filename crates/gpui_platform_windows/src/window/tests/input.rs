@@ -140,7 +140,6 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     with_ime_window(async |cx, window| {
         let (field, mut replacements) = ImeField::install(cx)?;
-        start_preedit(window, "e");
         // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
         unsafe {
             SendMessageW(
@@ -159,12 +158,20 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
             _ = timeout.fuse() => None,
         };
         anyhow::ensure!(replacement == Some((None, "é".into())));
-        // SAFETY: The same HWND receives both notifications after the commit.
+        start_preedit(window, "ni");
+        // SAFETY: The same live HWND receives a UTF-16 unit and two notifications.
         unsafe {
+            SendMessageW(
+                window.hwnd,
+                WM_CHAR,
+                Some(WPARAM('你' as usize)),
+                Some(LPARAM(1)),
+            );
             SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None);
             SendMessageW(window.hwnd, WM_INPUTLANGCHANGE, None, None);
         }
         cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(replacements.try_recv()? == (None, "你".into()));
         anyhow::ensure!(field.marked.borrow().is_empty());
         anyhow::ensure!(replacements.try_recv().is_err());
         Ok(())
@@ -197,6 +204,40 @@ fn check_ime_cancellation(message: u32) -> anyhow::Result<()> {
         anyhow::ensure!(field.marked.borrow().is_empty());
         anyhow::ensure!(!window.state.ime_composing.get());
         anyhow::ensure!(replacements.try_recv().is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn ime_restart_survives_window_deactivation_until_its_own_end() -> anyhow::Result<()> {
+    with_ime_window(async |cx, window| {
+        let (field, mut replacements) = ImeField::install(cx)?;
+        start_preedit(window, "dsa");
+        // SAFETY: The test owns this live HWND. No pointers are passed.
+        unsafe { SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None) };
+        start_preedit(window, "ni");
+        // SAFETY: A zero low word denotes WA_INACTIVE on this live test HWND.
+        unsafe { SendMessageW(window.hwnd, WM_ACTIVATE, None, None) };
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(*field.marked.borrow() == "ni");
+        anyhow::ensure!(replacements.try_recv().is_err());
+
+        // SAFETY: The activation message passes no pointers and targets the live test HWND.
+        unsafe {
+            SendMessageW(
+                window.hwnd,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_ACTIVE as usize)),
+                None,
+            )
+        };
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(*field.marked.borrow() == "ni");
+        // SAFETY: This ends only the second composition on the same live HWND.
+        unsafe { SendMessageW(window.hwnd, WM_IME_ENDCOMPOSITION, None, None) };
+        cx.foreground_executor().spawn(async {}).await;
+        anyhow::ensure!(replacements.try_recv()? == (Some(0..2), String::new()));
+        anyhow::ensure!(field.marked.borrow().is_empty());
         Ok(())
     })
 }

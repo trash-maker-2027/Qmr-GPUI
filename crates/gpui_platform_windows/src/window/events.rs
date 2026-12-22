@@ -821,7 +821,10 @@ impl WindowsWindowInner {
             .executor
             .spawn(async move {
                 let Some(this) = this.upgrade() else { return };
-                if !this.is_registered() || this.state.ime_composing.get() {
+                if !this.is_registered()
+                    || this.state.ime_composing.get()
+                    || this.state.ime_focus.get().is_some()
+                {
                     return;
                 }
                 this.with_input_handler(|handler| {
